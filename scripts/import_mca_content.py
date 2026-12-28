@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Importa y convierte los assets y datos de MCA Reborn (1.21.1, GPL-3.0)
+al formato Content Mod (.hmod API 0.2) de Horizon 26.3 (resourcepack 97.1, datapack 121.0).
+"""
+
+import argparse
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+# 15 bloques de BlocksMCA.java
+BLOCKS: dict[str, dict[str, Any]] = {
+    "rose_gold_block": {
+        "template": "minecraft:gold_block",
+        "properties": {
+            "hardness": 3.0,
+            "explosion_resistance": 6.0,
+            "requires_tool": True,
+            "sounds": "minecraft:gold_block",
+        },
+        "item": True,
+    },
+    "infernal_flame": {
+        "template": "minecraft:soul_fire",
+        "properties": {
+            "light": 12,
+            "occludes": False,
+        },
+        "item": False,
+    },
+}
+
+HEADSTONES = [
+    ("gravelling_headstone", "minecraft:stone", 2.0),
+    ("upright_headstone", "minecraft:stone", 2.5),
+    ("slanted_headstone", "minecraft:stone", 2.5),
+    ("cross_headstone", "minecraft:stone", 2.5),
+    ("wall_headstone", "minecraft:stone", 2.5),
+    ("cobblestone_upright_headstone", "minecraft:cobblestone", 2.5),
+    ("cobblestone_slanted_headstone", "minecraft:cobblestone", 2.5),
+    ("wooden_upright_headstone", "minecraft:oak_planks", 1.5),
+    ("wooden_slanted_headstone", "minecraft:oak_planks", 1.5),
+    ("golden_upright_headstone", "minecraft:gold_block", 3.0),
+    ("golden_slanted_headstone", "minecraft:gold_block", 3.0),
+    ("deepslate_upright_headstone", "minecraft:deepslate", 3.5),
+    ("deepslate_slanted_headstone", "minecraft:deepslate", 3.5),
+]
+
+for hs_id, hs_sound, hs_hard in HEADSTONES:
+    BLOCKS[hs_id] = {
+        "template": "minecraft:carved_pumpkin",
+        "properties": {
+            "hardness": hs_hard,
+            "explosion_resistance": 6.0,
+            "sounds": hs_sound,
+            "occludes": False,
+        },
+        "shapes": {"default": [[0.125, 0.0, 0.125, 0.875, 0.875, 0.875]]},
+        "item": True,
+    }
+
+# 42 ítems independientes (los otros 14 se generan vía `"item": true` en BLOCKS).
+ITEMS: dict[str, dict[str, Any]] = {
+    # Huevos generadores
+    "male_villager_spawn_egg": {"template": "minecraft:villager_spawn_egg", "max_stack_size": 64},
+    "female_villager_spawn_egg": {"template": "minecraft:villager_spawn_egg", "max_stack_size": 64},
+    "male_zombie_villager_spawn_egg": {"template": "minecraft:zombie_villager_spawn_egg", "max_stack_size": 64},
+    "female_zombie_villager_spawn_egg": {"template": "minecraft:zombie_villager_spawn_egg", "max_stack_size": 64},
+    "grim_reaper_spawn_egg": {"template": "minecraft:wither_skeleton_spawn_egg", "max_stack_size": 64},
+    # Bebés
+    "baby_boy": {"template": "minecraft:paper", "max_stack_size": 1, "rarity": "uncommon"},
+    "baby_girl": {"template": "minecraft:paper", "max_stack_size": 1, "rarity": "uncommon"},
+    "sirben_baby_boy": {"template": "minecraft:paper", "max_stack_size": 1, "rarity": "rare"},
+    "sirben_baby_girl": {"template": "minecraft:paper", "max_stack_size": 1, "rarity": "rare"},
+    # Anillos y romance
+    "wedding_ring": {"template": "minecraft:gold_ingot", "max_stack_size": 1, "rarity": "uncommon"},
+    "wedding_ring_rg": {"template": "minecraft:gold_ingot", "max_stack_size": 1, "rarity": "uncommon"},
+    "engagement_ring": {"template": "minecraft:gold_ingot", "max_stack_size": 1, "rarity": "uncommon"},
+    "engagement_ring_rg": {"template": "minecraft:gold_ingot", "max_stack_size": 1, "rarity": "uncommon"},
+    "matchmakers_ring": {"template": "minecraft:gold_ingot", "max_stack_size": 2, "rarity": "uncommon"},
+    "bouquet": {"template": "minecraft:poppy", "max_stack_size": 1},
+    # Herramientas, cosméticos y utilidades MCA
+    "villager_editor": {"template": "minecraft:stick", "max_stack_size": 1, "rarity": "epic"},
+    "staff_of_life": {"template": "minecraft:blaze_rod", "max_stack_size": 1, "rarity": "epic"},
+    "whistle": {"template": "minecraft:iron_ingot", "max_stack_size": 1},
+    "blueprint": {"template": "minecraft:paper", "max_stack_size": 1, "rarity": "uncommon"},
+    "family_tree": {"template": "minecraft:book", "max_stack_size": 1, "rarity": "uncommon"},
+    "villager_tracker": {"template": "minecraft:compass", "max_stack_size": 1},
+    "scythe": {
+        "template": "minecraft:diamond_sword",
+        "max_stack_size": 1,
+        "rarity": "epic",
+        "components": {
+            "minecraft:max_damage": 1561,
+            "minecraft:attribute_modifiers": [
+                {
+                    "type": "minecraft:attack_damage",
+                    "id": "minecraft:base_attack_damage",
+                    "amount": 9.0,
+                    "operation": "add_value",
+                    "slot": "mainhand",
+                }
+            ],
+        },
+    },
+    "potion_of_femininity": {"template": "minecraft:glass_bottle", "max_stack_size": 1, "rarity": "uncommon"},
+    "potion_of_masculinity": {"template": "minecraft:glass_bottle", "max_stack_size": 1, "rarity": "uncommon"},
+    "needle_and_thread": {"template": "minecraft:string", "max_stack_size": 1},
+    "comb": {"template": "minecraft:stick", "max_stack_size": 1},
+    # Libros y papeles
+    "book_death": {"template": "minecraft:book", "max_stack_size": 1},
+    "book_romance": {"template": "minecraft:book", "max_stack_size": 1},
+    "book_family": {"template": "minecraft:book", "max_stack_size": 1},
+    "book_rose_gold": {"template": "minecraft:book", "max_stack_size": 1},
+    "book_infection": {"template": "minecraft:book", "max_stack_size": 1},
+    "book_blueprint": {"template": "minecraft:book", "max_stack_size": 1},
+    "book_supporters": {"template": "minecraft:book", "max_stack_size": 1},
+    "book_cult_0": {"template": "minecraft:book", "max_stack_size": 1},
+    "book_cult_1": {"template": "minecraft:book", "max_stack_size": 1},
+    "book_cult_2": {"template": "minecraft:book", "max_stack_size": 1},
+    "book_cult_ancient": {"template": "minecraft:book", "max_stack_size": 1, "rarity": "rare"},
+    "civil_registry": {"template": "minecraft:book", "max_stack_size": 1, "rarity": "uncommon"},
+    "letter": {"template": "minecraft:paper", "max_stack_size": 16},
+    "divorce_papers": {"template": "minecraft:paper", "max_stack_size": 16},
+    # Materiales
+    "rose_gold_dust": {"template": "minecraft:glowstone_dust", "max_stack_size": 64},
+    "rose_gold_ingot": {"template": "minecraft:gold_ingot", "max_stack_size": 64},
+}
+
+ENTITY_TYPES: dict[str, dict[str, Any]] = {
+    "male_villager": {
+        "template": "minecraft:wandering_trader",
+        "attributes": {
+            "minecraft:max_health": 20.0,
+            "minecraft:movement_speed": 0.5,
+            "minecraft:follow_range": 48.0,
+        },
+    },
+    "female_villager": {
+        "template": "minecraft:wandering_trader",
+        "attributes": {
+            "minecraft:max_health": 20.0,
+            "minecraft:movement_speed": 0.5,
+            "minecraft:follow_range": 48.0,
+        },
+    },
+    "male_zombie_villager": {
+        "template": "minecraft:zombie",
+        "attributes": {
+            "minecraft:max_health": 20.0,
+            "minecraft:movement_speed": 0.25,
+        },
+    },
+    "female_zombie_villager": {
+        "template": "minecraft:zombie",
+        "attributes": {
+            "minecraft:max_health": 20.0,
+            "minecraft:movement_speed": 0.25,
+        },
+    },
+    "grim_reaper": {
+        "template": "minecraft:zombie",
+        "attributes": {
+            "minecraft:max_health": 300.0,
+            "minecraft:attack_damage": 8.0,
+            "minecraft:movement_speed": 0.3,
+        },
+    },
+}
+
+MENUS: dict[str, dict[str, Any]] = {
+    "villager_inventory": {"slots": 27, "data_slots": 0},
+}
+
+
+def write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def convert_ingredient_1_21_to_26_3(ing: Any) -> Any:
+    """Convierte ingredientes 1.21.1 (`{"item": "..."}` / `{"tag": "..."}`) a strings 26.3."""
+    if isinstance(ing, str):
+        return ing
+    if isinstance(ing, dict):
+        if "item" in ing:
+            return ing["item"]
+        if "tag" in ing:
+            tag = ing["tag"]
+            return tag if tag.startswith("#") else f"#{tag}"
+        return ing
+    if isinstance(ing, list):
+        converted = [convert_ingredient_1_21_to_26_3(x) for x in ing]
+        if len(converted) == 1:
+            return converted[0]
+        # En 26.3, un ingrediente puede ser una lista de ítems (no mezclar con tags).
+        if all(isinstance(x, str) and not x.startswith("#") for x in converted):
+            return converted
+        return converted[0]
+    return ing
+
+
+def convert_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
+    out = dict(recipe)
+    rtype = out.get("type", "")
+    if rtype == "minecraft:crafting_shaped" and isinstance(out.get("key"), dict):
+        out["key"] = {k: convert_ingredient_1_21_to_26_3(v) for k, v in out["key"].items()}
+    elif rtype == "minecraft:crafting_shapeless" and isinstance(out.get("ingredients"), list):
+        out["ingredients"] = [convert_ingredient_1_21_to_26_3(x) for x in out["ingredients"]]
+    elif rtype in ("minecraft:smelting", "minecraft:blasting", "minecraft:smoking", "minecraft:campfire_cooking"):
+        if "ingredient" in out:
+            out["ingredient"] = convert_ingredient_1_21_to_26_3(out["ingredient"])
+    return out
+
+
+def copy_tree(src: Path, dst: Path) -> int:
+    if not src.exists():
+        return 0
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst)
+    return sum(1 for p in dst.rglob("*") if p.is_file())
+
+
+def import_content(upstream_root: Path, out_content: Path) -> None:
+    res = upstream_root / "common" / "src" / "main" / "resources"
+    src_assets = res / "assets" / "mca"
+    src_data = res / "data" / "mca"
+    if not src_assets.exists() or not src_data.exists():
+        raise FileNotFoundError(f"No se encontró assets/mca o data/mca en {res}")
+
+    dst_assets = out_content / "assets" / "mca"
+    dst_data = out_content / "data" / "mca"
+
+    # Limpiar directorios generados manteniendo horizon-mod.toml intacto.
+    for sub in (dst_assets, dst_data):
+        if sub.exists():
+            shutil.rmtree(sub)
+    dst_assets.mkdir(parents=True, exist_ok=True)
+    dst_data.mkdir(parents=True, exist_ok=True)
+
+    counts: dict[str, int] = {}
+
+    # 1. Copiar assets compatibles (excluimos shaders post-procesado Java).
+    for folder in ["api", "blockstates", "lang", "models", "particles", "skins", "sounds", "textures"]:
+        counts[f"assets/{folder}"] = copy_tree(src_assets / folder, dst_assets / folder)
+    if (src_assets / "sounds.json").exists():
+        shutil.copy2(src_assets / "sounds.json", dst_assets / "sounds.json")
+        counts["assets/sounds.json"] = 1
+
+    # Añadir clave de creative tab en en_us y es_es (y fallback si ya existen).
+    for lang_file, tab_title in [
+        ("en_us.json", "Minecraft Comes Alive"),
+        ("es_es.json", "Minecraft Comes Alive"),
+    ]:
+        lf = dst_assets / "lang" / lang_file
+        if lf.exists():
+            lang_data = json.loads(lf.read_text(encoding="utf-8"))
+            lang_data.setdefault("itemGroup.mca.main", tab_title)
+            write_json(lf, lang_data)
+
+    # 2. Generar definiciones de ítem 26.3 (`assets/mca/items/<id>.json`) para todos los 56 ítems.
+    all_item_ids: list[str] = list(ITEMS.keys()) + [
+        bid for bid, bspec in BLOCKS.items() if bspec.get("item") is True
+    ]
+    for item_id in all_item_ids:
+        model_ref = f"mca:item/{item_id}"
+        if not (dst_assets / "models" / "item" / f"{item_id}.json").exists():
+            if (dst_assets / "models" / "block" / f"{item_id}.json").exists():
+                model_ref = f"mca:block/{item_id}"
+        write_json(
+            dst_assets / "items" / f"{item_id}.json",
+            {"model": {"type": "minecraft:model", "model": model_ref}},
+        )
+    counts["assets/items(26.3)"] = len(all_item_ids)
+
+    # 3. Declaraciones Horizon (`data/mca/horizon/{block,item,entity_type,menu,creative_tab}`).
+    for bid, bspec in BLOCKS.items():
+        write_json(dst_data / "horizon" / "block" / f"{bid}.json", bspec)
+    for iid, ispec in ITEMS.items():
+        write_json(dst_data / "horizon" / "item" / f"{iid}.json", ispec)
+    for eid, espec in ENTITY_TYPES.items():
+        write_json(dst_data / "horizon" / "entity_type" / f"{eid}.json", espec)
+    for mid, mspec in MENUS.items():
+        write_json(dst_data / "horizon" / "menu" / f"{mid}.json", mspec)
+
+    write_json(
+        dst_data / "horizon" / "creative_tab" / "mca.json",
+        {
+            "title": "itemGroup.mca.main",
+            "icon": "mca:wedding_ring",
+            "items": [f"mca:{iid}" for iid in all_item_ids],
+        },
+    )
+    counts["horizon/declarations"] = len(BLOCKS) + len(ITEMS) + len(ENTITY_TYPES) + len(MENUS) + 1
+
+    # 4. Copiar datos de dominio MCA (diálogos, regalos, nombres, pieles, edificios, tags, loot).
+    # Omitimos `advancement` en Fase 1 hasta registrar los 10 `native_criteria` de MCA en Fase 5/6.
+    for folder in ["building_types", "dialogues", "gifts", "hair_layers", "loot_table", "mca_names", "skins", "tags", "tasks"]:
+        counts[f"data/{folder}"] = copy_tree(src_data / folder, dst_data / folder)
+
+    # 5. Convertir las 50 recetas 1.21.1 -> 26.3.
+    rec_count = 0
+    for rp in sorted((src_data / "recipe").glob("*.json")):
+        raw = json.loads(rp.read_text(encoding="utf-8"))
+        conv = convert_recipe(raw)
+        write_json(dst_data / "recipe" / rp.name, conv)
+        rec_count += 1
+    counts["data/recipe(26.3)"] = rec_count
+
+    print("Importación completada:")
+    for k, v in counts.items():
+        print(f"  {k:24s}: {v}")
+    total_files = sum(1 for p in out_content.rglob("*") if p.is_file())
+    total_mb = sum(p.stat().st_size for p in out_content.rglob("*") if p.is_file()) / (1024 * 1024)
+    print(f"Total en {out_content}: {total_files} archivos ({total_mb:.2f} MiB)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--upstream", type=Path, required=True, help="Ruta al clon de Luke100000/minecraft-comes-alive")
+    parser.add_argument("--out", type=Path, default=Path("mca-content"), help="Carpeta destino del Content Mod")
+    args = parser.parse_args()
+    import_content(args.upstream.resolve(), args.out.resolve())
+
+
+if __name__ == "__main__":
+    main()

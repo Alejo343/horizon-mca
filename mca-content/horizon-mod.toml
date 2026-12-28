@@ -1,8 +1,8 @@
 id = "mca"
 name = "Minecraft Comes Alive (Horizon)"
-version = "0.1.0-alpha.0"
-description = "Port de Minecraft Comes Alive para Horizon 26.3 (Fase 0: vertical slice)."
-authors = ["horizon-mca"]
+version = "0.2.0-alpha.0"
+description = "Port de Minecraft Comes Alive para Horizon 26.3 (Fase 1: ítems, bloques, entidades, pieles, sonidos y datos JSON)."
+authors = ["horizon-mca", "MCA Reborn contributors (GPL-3.0)"]
 api = "0.2"
 side = "both"
 capabilities = ["registries"]

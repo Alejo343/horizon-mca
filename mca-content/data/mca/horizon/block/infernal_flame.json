@@ -1,0 +1,8 @@
+{
+  "template": "minecraft:soul_fire",
+  "properties": {
+    "light": 12,
+    "occludes": false
+  },
+  "item": false
+}

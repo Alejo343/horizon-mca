@@ -91,6 +91,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
       - name: Cache Cargo registry and Horizon server target
         uses: actions/cache@v4
         with:
@@ -104,7 +107,13 @@ jobs:
             horizon-server-${{ env.HORIZON_SERVER_REV }}-
 
       - name: Build headless horizon-engine with MCA
-        run: python3 scripts/build_engine.py --mode server --out dist/server
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          python3 scripts/build_engine.py --mode server --out dist/server
+          sccache --show-stats || true
 
       - name: Verify binary --launch-api
         run: |
@@ -132,6 +141,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
       - name: Cache Cargo registry and Horizon client target
         uses: actions/cache@v4
         with:
@@ -146,7 +158,13 @@ jobs:
 
       - name: Build Windows offline horizon-client.exe with MCA
         shell: bash
-        run: python3 scripts/build_engine.py --mode client --out dist/client-windows
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          python3 scripts/build_engine.py --mode client --out dist/client-windows
+          sccache --show-stats || true
 
       - uses: actions/upload-artifact@v4
         with:
