@@ -1,17 +1,21 @@
 //! Crate puro de dominio para Horizon MCA (sin dependencia de `horizon-client`).
 //!
-//! Mantiene la lógica de negocio, modelos de datos y protocolo cliente-servidor
-//! completamente desacoplados del motor para permitir pruebas unitarias rápidas
-//! con `cargo test` y facilitar portabilidad futura entre versiones de Horizon.
+//! Mantiene la lógica de negocio, modelos de datos de aldeanos, cargadores de
+//! catálogos JSON y protocolo cliente-servidor completamente desacoplados del motor.
+
+pub mod catalog;
+pub mod villager;
 
 use serde::{Deserialize, Serialize};
 
+use crate::villager::{Gender, VillagerData};
+
 /// Identificador del mod y namespace en Horizon.
 pub const MOD_ID: &str = "mca";
-/// Versión actual del port (Fase 0: vertical slice).
+/// Versión actual del port.
 pub const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Versión de protocolo de red interna de MCA sobre `horizon:mod_net`.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Canal Cliente -> Servidor sobre `horizon:mod_net`.
 pub const CHANNEL_C2S: &str = "mca:c2s";
@@ -21,19 +25,29 @@ pub const CHANNEL_S2C: &str = "mca:s2c";
 /// Límite de seguridad en bytes por mensaje `horizon:mod_net` (Horizon impone 30 000 B).
 pub const MAX_NET_PAYLOAD_BYTES: usize = 30_000;
 
+/// Formatea un UUID `u128` como cadena hexadecimal de 32 caracteres para llaves JSON/NBT.
+pub fn uuid_hex(uuid: u128) -> String {
+    format!("{uuid:032x}")
+}
+
 /// Mensajes enviados del servidor al cliente sobre `mca:s2c`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerToClient {
-    /// Solicitud de verificación de conectividad cliente-servidor (Fase 0).
+    /// Solicitud de verificación de conectividad cliente-servidor.
     Ping { nonce: u64, server_version: String },
+    /// Instantánea de un aldeano al interactuar con él (base para Fase 3/4).
+    VillagerSnapshot {
+        entity_id: u32,
+        villager: VillagerData,
+    },
 }
 
 /// Mensajes enviados del cliente al servidor sobre `mca:c2s`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientToServer {
-    /// Respuesta del cliente al `Ping` del servidor (Fase 0).
+    /// Respuesta del cliente al `Ping` del servidor.
     Pong {
         nonce: u64,
         client_version: String,
@@ -79,11 +93,15 @@ pub fn decode_message<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, W
     serde_json::from_slice(bytes).map_err(|e| WireError::Decode(e.to_string()))
 }
 
-/// Subcomandos soportados por `/mca` en Fase 0.
+/// Subcomandos soportados por `/mca`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McaCommand {
     Version,
     Ping,
+    Stats,
+    Spawn(Option<Gender>),
+    Inspect,
+    SetHearts(i32),
     Help,
 }
 
@@ -97,6 +115,20 @@ pub fn parse_command(raw: &str) -> Option<McaCommand> {
     match parts.next() {
         Some("version") => Some(McaCommand::Version),
         Some("ping") => Some(McaCommand::Ping),
+        Some("stats") => Some(McaCommand::Stats),
+        Some("spawn") => {
+            let gender = match parts.next() {
+                Some("male") | Some("m") | Some("hombre") => Some(Gender::Male),
+                Some("female") | Some("f") | Some("mujer") => Some(Gender::Female),
+                _ => None,
+            };
+            Some(McaCommand::Spawn(gender))
+        }
+        Some("inspect") => Some(McaCommand::Inspect),
+        Some("set-hearts") | Some("hearts") => {
+            let val = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            Some(McaCommand::SetHearts(val))
+        }
         Some("help") | None => Some(McaCommand::Help),
         Some(_) => Some(McaCommand::Help),
     }
@@ -137,6 +169,14 @@ mod tests {
     fn parses_mca_commands() {
         assert_eq!(parse_command("/mca ping"), Some(McaCommand::Ping));
         assert_eq!(parse_command("mca version"), Some(McaCommand::Version));
+        assert_eq!(parse_command("/mca stats"), Some(McaCommand::Stats));
+        assert_eq!(parse_command("/mca spawn"), Some(McaCommand::Spawn(None)));
+        assert_eq!(
+            parse_command("/mca spawn female"),
+            Some(McaCommand::Spawn(Some(Gender::Female)))
+        );
+        assert_eq!(parse_command("/mca inspect"), Some(McaCommand::Inspect));
+        assert_eq!(parse_command("/mca set-hearts 80"), Some(McaCommand::SetHearts(80)));
         assert_eq!(parse_command("/mca"), Some(McaCommand::Help));
         assert_eq!(parse_command("/say hello"), None);
     }

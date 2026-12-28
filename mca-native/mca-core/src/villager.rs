@@ -1,0 +1,564 @@
+//! Modelo de datos de aldeanos MCA: genética, rasgos, personalidad, ánimo, apariencia y recuerdos.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::{McaCatalog, Rng64};
+
+/// Versión actual del esquema persistido en `AttachmentType<VillagerData>`.
+pub const VILLAGER_SCHEMA_VERSION: u16 = 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gender {
+    #[default]
+    Male,
+    Female,
+}
+
+impl Gender {
+    pub fn entity_kind(self) -> &'static str {
+        match self {
+            Self::Male => "mca:male_villager",
+            Self::Female => "mca:female_villager",
+        }
+    }
+
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::Male => "Hombre",
+            Self::Female => "Mujer",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgeStage {
+    Baby,
+    Toddler,
+    Child,
+    Teen,
+    #[default]
+    Adult,
+}
+
+impl AgeStage {
+    pub fn height_factor(self) -> f32 {
+        match self {
+            Self::Baby => 0.45,
+            Self::Toddler => 0.58,
+            Self::Child => 0.72,
+            Self::Teen => 0.88,
+            Self::Adult => 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Personality {
+    Athletic,
+    Confident,
+    Flirty,
+    #[default]
+    Friendly,
+    Greedy,
+    Grumpy,
+    Jovial,
+    Lazy,
+    Odd,
+    Peaceful,
+    Playful,
+    Sensitive,
+    Sleepy,
+    Witty,
+}
+
+impl Personality {
+    pub const ALL: &'static [Self] = &[
+        Self::Athletic,
+        Self::Confident,
+        Self::Flirty,
+        Self::Friendly,
+        Self::Greedy,
+        Self::Grumpy,
+        Self::Jovial,
+        Self::Lazy,
+        Self::Odd,
+        Self::Peaceful,
+        Self::Playful,
+        Self::Sensitive,
+        Self::Sleepy,
+        Self::Witty,
+    ];
+
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::Athletic => "Atlético",
+            Self::Confident => "Seguro",
+            Self::Flirty => "Coqueto",
+            Self::Friendly => "Amigable",
+            Self::Greedy => "Codicioso",
+            Self::Grumpy => "Gruñón",
+            Self::Jovial => "Jovial",
+            Self::Lazy => "Perezoso",
+            Self::Odd => "Excéntrico",
+            Self::Peaceful => "Pacífico",
+            Self::Playful => "Juguetón",
+            Self::Sensitive => "Sensible",
+            Self::Sleepy => "Somnoliento",
+            Self::Witty => "Ingenioso",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mood {
+    Depressed,
+    Sad,
+    Uncomfortable,
+    #[default]
+    Passive,
+    Happy,
+    Overjoyed,
+    Bored,
+    Entertained,
+    Angry,
+    Furious,
+    Flirty,
+}
+
+impl Mood {
+    pub fn from_points(points: i32) -> Self {
+        match points {
+            ..=-15 => Self::Depressed,
+            -14..=-8 => Self::Sad,
+            -7..=-3 => Self::Uncomfortable,
+            -2..=2 => Self::Passive,
+            3..=9 => Self::Happy,
+            10.. => Self::Overjoyed,
+        }
+    }
+
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::Depressed => "Deprimido",
+            Self::Sad => "Triste",
+            Self::Uncomfortable => "Incómodo",
+            Self::Passive => "Tranquilo",
+            Self::Happy => "Feliz",
+            Self::Overjoyed => "Radiante",
+            Self::Bored => "Aburrido",
+            Self::Entertained => "Entretenido",
+            Self::Angry => "Enojado",
+            Self::Furious => "Furioso",
+            Self::Flirty => "Coqueto",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trait {
+    Small,
+    Tall,
+    Weak,
+    Tough,
+    ColorBlind,
+    Rainbow,
+    Electrified,
+    Heterochromia,
+    LeftHanded,
+    Vegetarian,
+    LactoseIntolerant,
+    Coeliac,
+    Dwarf,
+}
+
+impl Trait {
+    pub const COMMON: &'static [Self] = &[
+        Self::Small,
+        Self::Tall,
+        Self::Weak,
+        Self::Tough,
+        Self::LeftHanded,
+        Self::Vegetarian,
+        Self::Heterochromia,
+        Self::ColorBlind,
+        Self::Rainbow,
+        Self::Dwarf,
+    ];
+
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::Small => "Bajo",
+            Self::Tall => "Alto",
+            Self::Weak => "Débil",
+            Self::Tough => "Resistente",
+            Self::ColorBlind => "Daltónico",
+            Self::Rainbow => "Arcoíris",
+            Self::Electrified => "Electrificado",
+            Self::Heterochromia => "Heterocromía",
+            Self::LeftHanded => "Zurdo",
+            Self::Vegetarian => "Vegetariano",
+            Self::LactoseIntolerant => "Intolerante a la lactosa",
+            Self::Coeliac => "Celíaco",
+            Self::Dwarf => "Enano",
+        }
+    }
+}
+
+/// Genes normalizados (0.0..=1.0) heredables entre padres e hijos.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Genetics {
+    /// Estatura (0.0 baja .. 1.0 alta).
+    pub size: f32,
+    /// Complexión horizontal (0.0 delgado .. 1.0 ancho).
+    pub width: f32,
+    /// Melanina de la piel (0.0 clara .. 1.0 oscura).
+    pub melanin: f32,
+    /// Hemoglobina / subtono cálido de la piel.
+    pub hemoglobin: f32,
+    /// Eumelanina del cabello (oscuridad).
+    pub eumelanin: f32,
+    /// Feomelanina del cabello (rojizo/rubio).
+    pub pheomelanin: f32,
+    /// Tono de voz (0.8..=1.2).
+    pub voice_pitch: f32,
+}
+
+impl Default for Genetics {
+    fn default() -> Self {
+        Self {
+            size: 0.5,
+            width: 0.5,
+            melanin: 0.35,
+            hemoglobin: 0.45,
+            eumelanin: 0.65,
+            pheomelanin: 0.25,
+            voice_pitch: 1.0,
+        }
+    }
+}
+
+impl Genetics {
+    pub fn random(rng: &mut Rng64) -> Self {
+        // Distribución más natural promediando dos tiradas uniformes.
+        let bell = |r: &mut Rng64| (r.next_f32() + r.next_f32()) * 0.5;
+        Self {
+            size: bell(rng),
+            width: bell(rng),
+            melanin: rng.next_f32(),
+            hemoglobin: bell(rng),
+            eumelanin: rng.next_f32(),
+            pheomelanin: rng.next_f32(),
+            voice_pitch: 0.85 + rng.next_f32() * 0.30,
+        }
+    }
+
+    /// Hereda genes mezclando padre y madre con pequeña mutación (preparado para Fase 5).
+    pub fn inherit(a: &Self, b: &Self, rng: &mut Rng64) -> Self {
+        let mix = |x: f32, y: f32, r: &mut Rng64| {
+            let t = r.next_f32();
+            let mutation = (r.next_f32() - 0.5) * 0.12;
+            (x * t + y * (1.0 - t) + mutation).clamp(0.0, 1.0)
+        };
+        Self {
+            size: mix(a.size, b.size, rng),
+            width: mix(a.width, b.width, rng),
+            melanin: mix(a.melanin, b.melanin, rng),
+            hemoglobin: mix(a.hemoglobin, b.hemoglobin, rng),
+            eumelanin: mix(a.eumelanin, b.eumelanin, rng),
+            pheomelanin: mix(a.pheomelanin, b.pheomelanin, rng),
+            voice_pitch: (0.85 + mix((a.voice_pitch - 0.85) / 0.30, (b.voice_pitch - 0.85) / 0.30, rng) * 0.30),
+        }
+    }
+
+    /// Escala vertical para renderizado humanoide en Fase 3.
+    pub fn scale_y(&self, stage: AgeStage, traits: &[Trait]) -> f32 {
+        let mut s = (0.88 + self.size * 0.24) * stage.height_factor();
+        if traits.contains(&Trait::Tall) {
+            s *= 1.12;
+        }
+        if traits.contains(&Trait::Small) || traits.contains(&Trait::Dwarf) {
+            s *= 0.82;
+        }
+        s.clamp(0.42, 1.25)
+    }
+
+    /// Escala horizontal para renderizado humanoide en Fase 3.
+    pub fn scale_xz(&self, stage: AgeStage) -> f32 {
+        ((0.88 + self.width * 0.24) * stage.height_factor()).clamp(0.45, 1.20)
+    }
+
+    /// Tinte RGB (`0xRRGGBB`) aproximado para la piel a partir de melanina y hemoglobina.
+    pub fn skin_rgb(&self) -> u32 {
+        let m = self.melanin.clamp(0.0, 1.0);
+        let h = self.hemoglobin.clamp(0.0, 1.0);
+        let r = (242.0 - m * 145.0 + h * 10.0).clamp(45.0, 255.0) as u32;
+        let g = (206.0 - m * 138.0 - h * 6.0).clamp(32.0, 235.0) as u32;
+        let b = (176.0 - m * 126.0 - h * 10.0).clamp(24.0, 215.0) as u32;
+        (r << 16) | (g << 8) | b
+    }
+
+    /// Tinte RGB (`0xRRGGBB`) aproximado para el cabello a partir de eumelanina y feomelanina.
+    pub fn hair_rgb(&self) -> u32 {
+        let e = self.eumelanin.clamp(0.0, 1.0);
+        let p = self.pheomelanin.clamp(0.0, 1.0);
+        let r = (225.0 * (1.0 - e * 0.82) + p * 45.0).clamp(22.0, 245.0) as u32;
+        let g = (195.0 * (1.0 - e * 0.86) - p * 25.0).clamp(18.0, 225.0) as u32;
+        let b = (155.0 * (1.0 - e * 0.90) - p * 45.0).clamp(14.0, 200.0) as u32;
+        (r << 16) | (g << 8) | b
+    }
+}
+
+/// Apariencia sincronizada al cliente para el render humanoide (Fase 3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Appearance {
+    pub clothing: String,
+    #[serde(default)]
+    pub hair_back: Option<String>,
+    #[serde(default)]
+    pub hair_bangs: Option<String>,
+    #[serde(default)]
+    pub hair_sides: Option<String>,
+    #[serde(default)]
+    pub hair_top: Option<String>,
+    #[serde(default)]
+    pub hair_overlay: Option<String>,
+    #[serde(default)]
+    pub eye_style: u8,
+}
+
+/// Relación y memoria de un aldeano respecto a un jugador concreto.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerMemory {
+    pub hearts: i32,
+    #[serde(default)]
+    pub interaction_fatigue: u16,
+    #[serde(default)]
+    pub gifts_given: u32,
+    #[serde(default)]
+    pub engaged: bool,
+    #[serde(default)]
+    pub married: bool,
+}
+
+/// Estado completo y persistente de un aldeano MCA guardado en `AttachmentType<VillagerData>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VillagerData {
+    #[serde(default = "default_schema")]
+    pub schema: u16,
+    pub name: String,
+    pub gender: Gender,
+    #[serde(default)]
+    pub age_stage: AgeStage,
+    #[serde(default = "default_profession")]
+    pub profession: String,
+    #[serde(default)]
+    pub personality: Personality,
+    #[serde(default)]
+    pub mood: Mood,
+    #[serde(default)]
+    pub mood_points: i32,
+    #[serde(default)]
+    pub traits: Vec<Trait>,
+    #[serde(default)]
+    pub genetics: Genetics,
+    #[serde(default)]
+    pub appearance: Appearance,
+    /// Mapa `player_uuid_hex -> PlayerMemory`.
+    #[serde(default)]
+    pub memories: BTreeMap<String, PlayerMemory>,
+    #[serde(default)]
+    pub spouse_uuid: Option<String>,
+    #[serde(default)]
+    pub home_village: Option<String>,
+}
+
+fn default_schema() -> u16 {
+    VILLAGER_SCHEMA_VERSION
+}
+
+fn default_profession() -> String {
+    "minecraft:none".to_owned()
+}
+
+impl Default for VillagerData {
+    fn default() -> Self {
+        Self {
+            schema: VILLAGER_SCHEMA_VERSION,
+            name: "Villager".to_owned(),
+            gender: Gender::Male,
+            age_stage: AgeStage::Adult,
+            profession: default_profession(),
+            personality: Personality::Friendly,
+            mood: Mood::Passive,
+            mood_points: 0,
+            traits: Vec::new(),
+            genetics: Genetics::default(),
+            appearance: Appearance::default(),
+            memories: BTreeMap::new(),
+            spouse_uuid: None,
+            home_village: None,
+        }
+    }
+}
+
+impl VillagerData {
+    /// Genera un perfil completo de aldeano MCA de forma determinista a partir de `seed`.
+    pub fn generate(seed: u64, gender: Gender, profession: &str, catalog: &McaCatalog) -> Self {
+        let mut rng = Rng64::new(seed);
+        let name = catalog.pick_name(gender, &mut rng);
+        let personality = Personality::ALL[rng.range_usize(Personality::ALL.len())];
+        let mood_points = (rng.range_usize(9) as i32) - 2; // -2..=6
+        let mood = Mood::from_points(mood_points);
+        let genetics = Genetics::random(&mut rng);
+
+        let mut traits = Vec::new();
+        if rng.chance(0.28) {
+            let t1 = Trait::COMMON[rng.range_usize(Trait::COMMON.len())];
+            traits.push(t1);
+            if rng.chance(0.18) {
+                let t2 = Trait::COMMON[rng.range_usize(Trait::COMMON.len())];
+                if !traits.contains(&t2) {
+                    traits.push(t2);
+                }
+            }
+        }
+
+        let pick_opt = |pool: &[String], prob: f32, r: &mut Rng64| -> Option<String> {
+            if pool.is_empty() || !r.chance(prob) {
+                None
+            } else {
+                Some(pool[r.range_usize(pool.len())].clone())
+            }
+        };
+
+        let appearance = Appearance {
+            clothing: catalog.pick_clothing(gender, profession, &mut rng),
+            hair_back: pick_opt(
+                &catalog.hair_layers.back,
+                if gender == Gender::Female { 0.85 } else { 0.35 },
+                &mut rng,
+            ),
+            hair_bangs: pick_opt(&catalog.hair_layers.bangs, 0.80, &mut rng),
+            hair_sides: pick_opt(&catalog.hair_layers.sides, 0.70, &mut rng),
+            hair_top: pick_opt(&catalog.hair_layers.top, 0.90, &mut rng),
+            hair_overlay: pick_opt(&catalog.hair_layers.overlay, 0.25, &mut rng),
+            eye_style: (rng.next_u64() % 6) as u8,
+        };
+
+        Self {
+            schema: VILLAGER_SCHEMA_VERSION,
+            name,
+            gender,
+            age_stage: AgeStage::Adult,
+            profession: profession.to_owned(),
+            personality,
+            mood,
+            mood_points,
+            traits,
+            genetics,
+            appearance,
+            memories: BTreeMap::new(),
+            spouse_uuid: None,
+            home_village: None,
+        }
+    }
+
+    pub fn hearts_for(&self, player_uuid_hex: &str) -> i32 {
+        self.memories
+            .get(player_uuid_hex)
+            .map_or(0, |m| m.hearts)
+    }
+
+    pub fn adjust_hearts(&mut self, player_uuid_hex: &str, delta: i32) -> i32 {
+        let entry = self
+            .memories
+            .entry(player_uuid_hex.to_owned())
+            .or_default();
+        entry.hearts = (entry.hearts + delta).clamp(-200, 1000);
+        entry.hearts
+    }
+
+    pub fn set_hearts(&mut self, player_uuid_hex: &str, value: i32) -> i32 {
+        let entry = self
+            .memories
+            .entry(player_uuid_hex.to_owned())
+            .or_default();
+        entry.hearts = value.clamp(-200, 1000);
+        entry.hearts
+    }
+
+    /// Formatea una ficha clara para mostrar en chat (`/mca inspect` o clic derecho en Fase 2).
+    pub fn format_summary(&self, viewer_uuid_hex: Option<&str>) -> Vec<String> {
+        let traits_str = if self.traits.is_empty() {
+            "Ninguno".to_owned()
+        } else {
+            self.traits
+                .iter()
+                .map(|t| t.label_es())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let hearts = viewer_uuid_hex.map_or(0, |u| self.hearts_for(u));
+        let prof_short = self.profession.strip_prefix("minecraft:").unwrap_or(&self.profession);
+        vec![
+            format!(
+                "[MCA] {} ({}, profesión: {})",
+                self.name,
+                self.gender.label_es(),
+                prof_short
+            ),
+            format!(
+                "  Personalidad: {} | Ánimo: {} ({:+}) | Corazones: {}",
+                self.personality.label_es(),
+                self.mood.label_es(),
+                self.mood_points,
+                hearts
+            ),
+            format!(
+                "  Rasgos: {} | Escala: {:.2}x | Piel: #{:06X} | Pelo: #{:06X}",
+                traits_str,
+                self.genetics.scale_y(self.age_stage, &self.traits),
+                self.genetics.skin_rgb(),
+                self.genetics.hair_rgb()
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_and_roundtrips_villager_data() {
+        let catalog = McaCatalog::new();
+        let mut v = VillagerData::generate(9999, Gender::Female, "minecraft:none", &catalog);
+        assert!(!v.name.is_empty());
+        assert_eq!(v.gender, Gender::Female);
+        assert_eq!(v.hearts_for("abc"), 0);
+        assert_eq!(v.adjust_hearts("abc", 35), 35);
+        assert_eq!(v.set_hearts("abc", 150), 150);
+
+        let raw = serde_json::to_string(&v).expect("serialize VillagerData");
+        let parsed: VillagerData = serde_json::from_str(&raw).expect("deserialize VillagerData");
+        assert_eq!(parsed, v);
+    }
+
+    #[test]
+    fn genetics_inheritance_stays_in_bounds() {
+        let mut rng = Rng64::new(77);
+        let a = Genetics::random(&mut rng);
+        let b = Genetics::random(&mut rng);
+        let child = Genetics::inherit(&a, &b, &mut rng);
+        assert!((0.0..=1.0).contains(&child.size));
+        assert!((0.0..=1.0).contains(&child.melanin));
+        assert!((0.85..=1.1501).contains(&child.voice_pitch));
+    }
+}
