@@ -94,22 +94,23 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
-      - name: Cache Cargo registry and Horizon server target
+      - name: Cache Cargo registry and sccache (Linux server)
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            .horizon-work/server/target
-          key: horizon-server-${{ env.HORIZON_SERVER_REV }}-${{ hashFiles('mca-native/**/Cargo.toml') }}
+            ${{ runner.temp }}/sccache
+          key: horizon-server-sccache-${{ env.HORIZON_SERVER_REV }}-${{ hashFiles('mca-native/**/Cargo.toml') }}
           restore-keys: |
-            horizon-server-${{ env.HORIZON_SERVER_REV }}-
+            horizon-server-sccache-${{ env.HORIZON_SERVER_REV }}-
 
       - name: Build headless horizon-engine with MCA
         env:
           RUSTC_WRAPPER: sccache
-          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_DIR: ${{ runner.temp }}/sccache
+          SCCACHE_CACHE_SIZE: "4G"
           CARGO_INCREMENTAL: "0"
         run: |
           python3 scripts/build_engine.py --mode server --out dist/server
@@ -144,23 +145,24 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
-      - name: Cache Cargo registry and Horizon client target
+      - name: Cache Cargo registry and sccache (Windows client)
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            .horizon-work/client/target
-          key: horizon-client-win-280c0ed-${{ hashFiles('mca-native/**/Cargo.toml') }}
+            ${{ runner.temp }}/sccache
+          key: horizon-client-win-sccache-280c0ed-${{ hashFiles('mca-native/**/Cargo.toml') }}
           restore-keys: |
-            horizon-client-win-280c0ed-
+            horizon-client-win-sccache-280c0ed-
 
       - name: Build Windows offline horizon-client.exe with MCA
         shell: bash
         env:
           RUSTC_WRAPPER: sccache
-          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_DIR: ${{ runner.temp }}/sccache
+          SCCACHE_CACHE_SIZE: "4G"
           CARGO_INCREMENTAL: "0"
         run: |
           python3 scripts/build_engine.py --mode client --out dist/client-windows

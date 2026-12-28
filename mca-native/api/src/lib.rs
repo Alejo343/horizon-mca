@@ -38,10 +38,12 @@ pub static VILLAGER_DATA: AttachmentType<VillagerData> = AttachmentType {
     codec: Some(AttachmentCodec {
         encode: |v| {
             let json = serde_json::to_string(v).map_err(|_| AttachmentError::Encode)?;
-            Ok([("json".into(), Tag::String(json))].into())
+            Ok([("json".into(), Tag::String(json.as_str().into()))].into())
         },
         decode: |data: &Compound| match data.get(&"json".into()) {
-            Some(Tag::String(s)) => serde_json::from_str(s).map_err(|_| AttachmentError::Decode),
+            Some(Tag::String(s)) => {
+                serde_json::from_str(&s.to_string_lossy()).map_err(|_| AttachmentError::Decode)
+            }
             _ => Err(AttachmentError::Decode),
         },
     }),
@@ -85,7 +87,7 @@ fn infer_gender(kind: &str, seed: u64) -> Gender {
 fn apply_visible_name(host: &mut dyn Host, entity_id: u32, name: &str) {
     if let Some(entity_ref) = host.entity(entity_id) {
         let nbt: Compound = [
-            ("CustomName".into(), Tag::String(name.to_owned())),
+            ("CustomName".into(), Tag::String(name.into())),
             ("CustomNameVisible".into(), Tag::Byte(1)),
         ]
         .into();
@@ -340,7 +342,7 @@ impl Hooks for McaMod {
                     VillagerData::generate(seed, gender, "minecraft:none", &cat)
                 };
                 let nbt: Compound = [
-                    ("CustomName".into(), Tag::String(data.name.clone())),
+                    ("CustomName".into(), Tag::String(data.name.as_str().into())),
                     ("CustomNameVisible".into(), Tag::Byte(1)),
                 ]
                 .into();
