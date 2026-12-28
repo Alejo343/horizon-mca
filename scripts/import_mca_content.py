@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Importa y convierte los assets y datos de MCA Reborn (1.21.1, GPL-3.0)
+"""Importa y convierte los assets y datos de MCA Reborn (rama oficial 26.3 / 8.2.3+26.3, GPL-3.0)
 al formato Content Mod (.hmod API 0.2) de Horizon 26.3 (resourcepack 97.1, datapack 121.0).
 """
 
@@ -260,19 +260,31 @@ def import_content(upstream_root: Path, out_content: Path) -> None:
             lang_data.setdefault("itemGroup.mca.main", tab_title)
             write_json(lf, lang_data)
 
-    # 2. Generar definiciones de ítem 26.3 (`assets/mca/items/<id>.json`) para todos los 56 ítems.
+    # 2. Definiciones de ítem 26.3 (`assets/mca/items/<id>.json`) para los 56 ítems.
+    # Reutilizamos el JSON nativo 26.3 de MCA cuando no depende de componentes custom aún no registrados.
     all_item_ids: list[str] = list(ITEMS.keys()) + [
         bid for bid, bspec in BLOCKS.items() if bspec.get("item") is True
     ]
+    native_items_dir = src_assets / "items"
     for item_id in all_item_ids:
-        model_ref = f"mca:item/{item_id}"
-        if not (dst_assets / "models" / "item" / f"{item_id}.json").exists():
-            if (dst_assets / "models" / "block" / f"{item_id}.json").exists():
-                model_ref = f"mca:block/{item_id}"
-        write_json(
-            dst_assets / "items" / f"{item_id}.json",
-            {"model": {"type": "minecraft:model", "model": model_ref}},
-        )
+        native_file = native_items_dir / f"{item_id}.json"
+        used_native = False
+        if native_file.exists():
+            raw_text = native_file.read_text(encoding="utf-8")
+            # Evitar componentes custom (`mca:...`) todavía no registrados en Fase 2.
+            if '"mca:' not in raw_text or '"model": "mca:' in raw_text and '"component": "mca:' not in raw_text:
+                parsed = json.loads(raw_text)
+                write_json(dst_assets / "items" / f"{item_id}.json", parsed)
+                used_native = True
+        if not used_native:
+            model_ref = f"mca:item/{item_id}"
+            if not (dst_assets / "models" / "item" / f"{item_id}.json").exists():
+                if (dst_assets / "models" / "block" / f"{item_id}.json").exists():
+                    model_ref = f"mca:block/{item_id}"
+            write_json(
+                dst_assets / "items" / f"{item_id}.json",
+                {"model": {"type": "minecraft:model", "model": model_ref}},
+            )
     counts["assets/items(26.3)"] = len(all_item_ids)
 
     # 3. Declaraciones Horizon (`data/mca/horizon/{block,item,entity_type,menu,creative_tab}`).
