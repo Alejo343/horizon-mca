@@ -1,0 +1,155 @@
+name: Build Horizon MCA (26.3)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_server:
+        description: "Compilar horizon-engine headless Linux x86_64 (VPS)"
+        type: boolean
+        default: true
+      build_client_windows:
+        description: "Compilar horizon-client.exe Windows x64 (Offline Launcher)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  HORIZON_SERVER_REV: "9f42064c11efe7ef3e5ed2baad7ddc2a3b36eea0"
+  HORIZON_TELEMETRY_URL: "off"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Rápido (~2 min): pruebas unitarias de mca-core + empaquetado/validación de .hmod y .hnmod.
+  test-and-pack:
+    name: Test mca-core & Pack (.hmod / .hnmod)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mca-native/mca-core -> target
+          shared-key: mca-core-tests
+
+      - name: Run mca-core unit tests
+        run: cargo test --manifest-path mca-native/mca-core/Cargo.toml
+
+      - name: Cache cargo-horizon-mod binary (9f42064)
+        id: cache-chm
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-horizon-mod
+          key: cargo-horizon-mod-${{ runner.os }}-${{ env.HORIZON_SERVER_REV }}
+
+      - name: Install cargo-horizon-mod from Horizon 9f42064
+        if: steps.cache-chm.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked \
+            --git https://github.com/horizon-rust/horizon \
+            --rev "$HORIZON_SERVER_REV" \
+            cargo-horizon-mod
+
+      - name: Build & check Content Mod (.hmod)
+        run: |
+          mkdir -p dist
+          (cd mca-content && cargo horizon-mod build)
+          cp mca-content/target/horizon-mod/mca.hmod dist/mca.hmod
+          cargo horizon-mod check dist/mca.hmod
+
+      - name: Pack & check Native Mod (.hnmod)
+        run: |
+          python3 scripts/pack_hnmod.py --src mca-native --out dist/mca.hnmod
+          cargo horizon-mod check dist/mca.hnmod
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mca-packages
+          path: |
+            dist/mca.hmod
+            dist/mca.hnmod
+          retention-days: 14
+
+  # Compila `horizon-engine` headless en Ubuntu 22.04 (GLIBC 2.35 <= Bookworm 2.36 del Docker VPS).
+  build-server:
+    name: Build Server Engine (Linux x86_64)
+    needs: test-and-pack
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.build_server) ||
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and Horizon server target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            .horizon-work/server/target
+          key: horizon-server-${{ env.HORIZON_SERVER_REV }}-${{ hashFiles('mca-native/**/Cargo.toml') }}
+          restore-keys: |
+            horizon-server-${{ env.HORIZON_SERVER_REV }}-
+
+      - name: Build headless horizon-engine with MCA
+        run: python3 scripts/build_engine.py --mode server --out dist/server
+
+      - name: Verify binary --launch-api
+        run: |
+          ./dist/server/horizon-engine --launch-api | head -n 30
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: horizon-server-mca-linux-x86_64
+          path: dist/server/*
+          retention-days: 14
+
+  # Compila `horizon-client.exe` offline (gerdaroot/Horizon-Offline-Launcher @ 280c0ed) con MCA.
+  build-client-windows:
+    name: Build Offline Client (Windows x64)
+    needs: test-and-pack
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.build_client_windows) ||
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and Horizon client target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            .horizon-work/client/target
+          key: horizon-client-win-280c0ed-${{ hashFiles('mca-native/**/Cargo.toml') }}
+          restore-keys: |
+            horizon-client-win-280c0ed-
+
+      - name: Build Windows offline horizon-client.exe with MCA
+        shell: bash
+        run: python3 scripts/build_engine.py --mode client --out dist/client-windows
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: horizon-client-mca-windows-x64
+          path: dist/client-windows/*
+          retention-days: 14

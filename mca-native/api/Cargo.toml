@@ -1,0 +1,11 @@
+[package]
+name = "mod-mca"
+version = "0.1.0-alpha.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Adaptador Horizon mod_api::Hooks para Minecraft Comes Alive (26.3)."
+
+[dependencies]
+# En builds de CI/launcher se redirige al checkout local de Horizon (9f42064 / 280c0ed).
+horizon-client = { git = "https://github.com/horizon-rust/horizon", rev = "9f42064c11efe7ef3e5ed2baad7ddc2a3b36eea0" }
+mca-core = { path = "../mca-core" }
