@@ -113,6 +113,21 @@ mod-mca = {{ path = "../mca/api" }}
         raise RuntimeError("No se encontró `horizon_client::entry::main();` en crates/horizon-client/src/main.rs")
     (bin_dir / "src" / "main.rs").write_text(patched_main, encoding="utf-8")
 
+    # En Windows, Horizon requiere 8 MB de stack en el hilo principal (el defecto de MSVC es 1 MB).
+    (bin_dir / "build.rs").write_text(
+        """fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let arg = match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+            Ok("msvc") => "/STACK:8388608",
+            _ => "-Wl,--stack,8388608",
+        };
+        println!("cargo:rustc-link-arg-bin=horizon-mca-bin={arg}");
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
     # Registrar los 3 miembros en el Cargo.toml del workspace de Horizon.
     ws_toml_path = horizon_dir / "Cargo.toml"
     ws_toml = ws_toml_path.read_text(encoding="utf-8")
