@@ -193,6 +193,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           cat > release-notes.md <<EOF
@@ -208,10 +209,11 @@ jobs:
           2. Haz copia de seguridad de tu \`horizon-client.exe\` actual y sustitúyelo por \`horizon-client-windows-x64.exe\` (renombrado a \`horizon-client.exe\`).
           EOF
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* -R "$REPO" --clobber
           else
             gh release create "$TAG" release-assets/* \
+              -R "$REPO" \
               --prerelease \
               --title "Horizon MCA ${TAG}" \
               --notes-file release-notes.md
