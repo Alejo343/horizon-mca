@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::catalog::{
     ConditionDef, DialogueQuestionDef, GiftTypeDef, McaCatalog, Rng64, format_mca_placeholders,
 };
+use crate::family::{FamilyTree, MoveState};
 use crate::villager::{AgeStage, Personality, VillagerData};
 
 /// Constantes exactas de `Config.java` en MCA Reborn 8.2.3+26.3.
@@ -168,13 +169,22 @@ pub fn matching_constraints(villager: &VillagerData, player_uuid_hex: &str) -> H
         }
     }
 
+    let player_node = FamilyTree::player_node_id(player_uuid_hex);
+    let is_child_of_player = villager.father_id.as_deref() == Some(player_node.as_str())
+        || villager.mother_id.as_deref() == Some(player_node.as_str());
+    let is_family = is_spouse || is_child_of_player;
+
     set.insert(if is_spouse { "spouse" } else { "!spouse" });
     set.insert(if is_engaged { "engaged" } else { "!engaged" });
     set.insert(if is_promised { "promised" } else { "!promised" });
-    set.insert(if is_spouse { "family" } else { "!family" });
-    set.insert("!kids");
+    set.insert(if is_family { "family" } else { "!family" });
+    set.insert(if is_child_of_player { "kids" } else { "!kids" });
     set.insert("!parent");
-    set.insert("!relative");
+    set.insert(if is_child_of_player {
+        "relative"
+    } else {
+        "!relative"
+    });
     set.insert("!orphan");
 
     let prof = villager.profession.as_str();
@@ -184,13 +194,20 @@ pub fn matching_constraints(villager: &VillagerData, player_uuid_hex: &str) -> H
     set.insert(if prof == "mca:outlaw" { "outlawed" } else { "!outlawed" });
     set.insert(if villager.can_trade() { "trader" } else { "!trader" });
 
-    // Rangos y aldea (Fase 6 completará VillageManager; por ahora !has_village)
     set.insert("peasant");
     set.insert("!noble");
     set.insert("!mayor");
     set.insert("!monarch");
-    set.insert("!following");
-    set.insert("!staying");
+    set.insert(if villager.move_state == MoveState::Follow {
+        "following"
+    } else {
+        "!following"
+    });
+    set.insert(if villager.move_state == MoveState::Stay {
+        "staying"
+    } else {
+        "!staying"
+    });
     set.insert(if villager.home_village.is_some() {
         "has_village"
     } else {
@@ -1029,12 +1046,15 @@ pub fn give_gift(
 }
 
 /// Acciones rápidas para el menú cofre de respaldo en Starling (Android),
-/// todas delegando directamente al motor real de `Dialogues` y `GiftType`.
+/// todas delegando directamente al motor real de `Dialogues`, `GiftType` y `FamilyTree`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StarlingSlotAction {
     MainAnswer(&'static str, &'static str, &'static str),
     Gift,
     Trade,
+    CycleMove,
+    FamilyTree,
+    Procreate,
 }
 
 pub const STARLING_CHEST_ACTIONS: &[(usize, StarlingSlotAction)] = &[
@@ -1045,7 +1065,10 @@ pub const STARLING_CHEST_ACTIONS: &[(usize, StarlingSlotAction)] = &[
     (14, StarlingSlotAction::MainAnswer("flirt", "Coquetear", "minecraft:poppy")),
     (15, StarlingSlotAction::MainAnswer("hug", "Abrazar", "mca:bouquet")),
     (16, StarlingSlotAction::MainAnswer("kiss", "Besar", "minecraft:rose_bush")),
+    (19, StarlingSlotAction::CycleMove),
+    (20, StarlingSlotAction::FamilyTree),
     (21, StarlingSlotAction::Gift),
+    (22, StarlingSlotAction::Procreate),
     (23, StarlingSlotAction::Trade),
 ];
 

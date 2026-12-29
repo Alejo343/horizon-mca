@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{McaCatalog, Rng64};
+use crate::family::MoveState;
 
 /// Versión actual del esquema persistido en `AttachmentType<VillagerData>`.
 pub const VILLAGER_SCHEMA_VERSION: u16 = 2;
@@ -547,6 +548,27 @@ pub struct VillagerData {
     /// Cola FIFO de los últimos 16 ítems regalados (`GiftSaturation.java`).
     #[serde(default)]
     pub gift_saturation: Vec<String>,
+    /// Estado de movimiento (`MoveState.java`: Libre, Quieto, Siguiendo).
+    #[serde(default)]
+    pub move_state: MoveState,
+    /// UUID hex del jugador al que sigue (si `move_state == MoveState::Follow`).
+    #[serde(default)]
+    pub follow_player: Option<String>,
+    /// IDs y nombres de padres para árbol genealógico e ícono `parents`.
+    #[serde(default)]
+    pub father_id: Option<String>,
+    #[serde(default)]
+    pub mother_id: Option<String>,
+    #[serde(default)]
+    pub father_name: Option<String>,
+    #[serde(default)]
+    pub mother_name: Option<String>,
+    /// Ticks acumulados para crecimiento `Child -> Teen -> Adult`.
+    #[serde(default)]
+    pub age_ticks: u64,
+    /// Último tick en el que procreó (para respetar cooldown oficial).
+    #[serde(default)]
+    pub last_procreate_tick: u64,
 }
 
 fn default_schema() -> u16 {
@@ -576,6 +598,14 @@ impl Default for VillagerData {
             spouse_name: None,
             home_village: None,
             gift_saturation: Vec::new(),
+            move_state: MoveState::Move,
+            follow_player: None,
+            father_id: None,
+            mother_id: None,
+            father_name: None,
+            mother_name: None,
+            age_ticks: 0,
+            last_procreate_tick: 0,
         }
     }
 }
@@ -641,6 +671,14 @@ impl VillagerData {
             spouse_name: None,
             home_village: None,
             gift_saturation: Vec::new(),
+            move_state: MoveState::Move,
+            follow_player: None,
+            father_id: None,
+            mother_id: None,
+            father_name: None,
+            mother_name: None,
+            age_ticks: 0,
+            last_procreate_tick: 0,
         }
     }
 

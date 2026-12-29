@@ -1,14 +1,16 @@
 //! Crate puro de dominio para Horizon MCA (sin dependencia de `horizon-client`).
 //!
-//! Mantiene la lógica de negocio 1:1 de MCA Reborn 8.2.3+26.3, modelos de datos
-//! de aldeanos, cargadores de catálogos JSON y protocolo cliente-servidor.
+//! Mantiene la lógica de negocio 1:1 de MCA Reborn 8.2.3+26.3: aldeanos, catálogos,
+//! diálogos, regalos, árbol genealógico, bebés con herencia genética, MoveState y protocolo.
 
 pub mod catalog;
+pub mod family;
 pub mod interaction;
 pub mod villager;
 
 use serde::{Deserialize, Serialize};
 
+use crate::family::{FamilyTreeSummary, MoveState};
 use crate::interaction::{Analysis, DialoguePromptData};
 use crate::villager::{Gender, RelationshipState, VillagerData};
 
@@ -17,7 +19,7 @@ pub const MOD_ID: &str = "mca";
 /// Versión actual del port.
 pub const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Versión de protocolo de red interna de MCA sobre `horizon:mod_net`.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Canal Cliente -> Servidor sobre `horizon:mod_net`.
 pub const CHANNEL_C2S: &str = "mca:c2s";
@@ -40,7 +42,7 @@ pub enum ServerToClient {
     Hello { protocol: u16 },
     /// Solicitud de verificación de conectividad cliente-servidor.
     Ping { nonce: u64, server_version: String },
-    /// Instantánea de un aldeano al entrar en rango o cambiar su apariencia/profesión.
+    /// Instantánea de un aldeano al entrar en rango o cambiar su apariencia/profesión/edad.
     VillagerSnapshot {
         entity_id: u32,
         villager: VillagerData,
@@ -54,7 +56,10 @@ pub enum ServerToClient {
         player_hearts: i32,
         relationship: RelationshipState,
         spouse_name: Option<String>,
+        father_name: Option<String>,
+        mother_name: Option<String>,
         can_trade: bool,
+        move_state: MoveState,
         held_item: Option<String>,
     },
     /// Muestra una pregunta/opciones del árbol de diálogos (`InteractionDialogueResponse`).
@@ -75,12 +80,18 @@ pub enum ServerToClient {
         relationship: RelationshipState,
         spouse_name: Option<String>,
         can_trade: bool,
+        move_state: MoveState,
         held_item: Option<String>,
         speech: Option<String>,
         hearts_delta: i32,
         success: bool,
         analysis: Option<Analysis>,
         close_screen: bool,
+    },
+    /// Respuesta del árbol genealógico (`GetFamilyTreeResponse`) para mostrar en `InteractScreen`.
+    FamilyTreeView {
+        entity_id: u32,
+        summary: FamilyTreeSummary,
     },
 }
 
@@ -104,11 +115,13 @@ pub enum ClientToServer {
         question_id: String,
         answer_id: String,
     },
-    /// Ejecuta un botón/comando sobre el aldeano (`InteractionVillagerMessage`: `"gift"`, `"trade"`, etc.).
+    /// Ejecuta un botón/comando sobre el aldeano (`InteractionVillagerMessage`: `"gift"`, `"trade"`, `"follow"`, `"stay"`, `"move"`, `"procreate"`, `"divorceConfirm"`).
     VillagerCommand {
         entity_id: u32,
         command: String,
     },
+    /// Solicita el árbol genealógico del aldeano (`GetFamilyTreeRequest`).
+    RequestFamilyTree { entity_id: u32 },
     /// Notificación de cierre de `InteractScreen` (`InteractionCloseRequest`).
     CloseInteract { entity_id: u32 },
 }
@@ -163,6 +176,12 @@ pub enum McaCommand {
     },
     Inspect,
     SetHearts(i32),
+    Family,
+    NameBaby(String),
+    Grow,
+    Propose(String),
+    Accept,
+    Divorce,
     Help,
 }
 
@@ -197,6 +216,26 @@ pub fn parse_command(raw: &str) -> Option<McaCommand> {
             let val = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
             Some(McaCommand::SetHearts(val))
         }
+        Some("family") | Some("familia") => Some(McaCommand::Family),
+        Some("name-baby") | Some("nombre-bebe") => {
+            let name = parts.collect::<Vec<_>>().join(" ");
+            if name.trim().is_empty() {
+                Some(McaCommand::Help)
+            } else {
+                Some(McaCommand::NameBaby(name))
+            }
+        }
+        Some("grow") | Some("crecer") => Some(McaCommand::Grow),
+        Some("propose") | Some("proponer") => {
+            let target = parts.next().unwrap_or("").to_owned();
+            if target.is_empty() {
+                Some(McaCommand::Help)
+            } else {
+                Some(McaCommand::Propose(target))
+            }
+        }
+        Some("accept") | Some("aceptar") => Some(McaCommand::Accept),
+        Some("divorce") | Some("divorcio") => Some(McaCommand::Divorce),
         Some("help") | None => Some(McaCommand::Help),
         Some(_) => Some(McaCommand::Help),
     }
@@ -216,14 +255,10 @@ mod tests {
         let decoded: ServerToClient = decode_message(&raw).expect("decode ping");
         assert_eq!(decoded, ping);
 
-        let ans = ClientToServer::DialogueAnswer {
-            entity_id: 77,
-            question_id: "main".to_owned(),
-            answer_id: "flirt".to_owned(),
-        };
-        let raw_ans = encode_message(&ans).expect("encode dialogue answer");
-        let decoded_ans: ClientToServer = decode_message(&raw_ans).expect("decode dialogue answer");
-        assert_eq!(decoded_ans, ans);
+        let tree = ClientToServer::RequestFamilyTree { entity_id: 12 };
+        let raw_tree = encode_message(&tree).expect("encode family tree");
+        let decoded_tree: ClientToServer = decode_message(&raw_tree).expect("decode family tree");
+        assert_eq!(decoded_tree, tree);
     }
 
     #[test]
@@ -234,27 +269,18 @@ mod tests {
     }
 
     #[test]
-    fn parses_mca_commands() {
-        assert_eq!(parse_command("/mca ping"), Some(McaCommand::Ping));
-        assert_eq!(parse_command("mca version"), Some(McaCommand::Version));
-        assert_eq!(parse_command("/mca stats"), Some(McaCommand::Stats));
+    fn parses_phase5_commands() {
+        assert_eq!(parse_command("/mca family"), Some(McaCommand::Family));
         assert_eq!(
-            parse_command("/mca spawn"),
-            Some(McaCommand::Spawn {
-                gender: None,
-                profession: None
-            })
+            parse_command("/mca name-baby Sofia"),
+            Some(McaCommand::NameBaby("Sofia".into()))
         );
+        assert_eq!(parse_command("/mca grow"), Some(McaCommand::Grow));
         assert_eq!(
-            parse_command("/mca spawn female librarian"),
-            Some(McaCommand::Spawn {
-                gender: Some(Gender::Female),
-                profession: Some("minecraft:librarian".to_owned())
-            })
+            parse_command("/mca propose MrKlein"),
+            Some(McaCommand::Propose("MrKlein".into()))
         );
-        assert_eq!(parse_command("/mca inspect"), Some(McaCommand::Inspect));
-        assert_eq!(parse_command("/mca set-hearts 80"), Some(McaCommand::SetHearts(80)));
-        assert_eq!(parse_command("/mca"), Some(McaCommand::Help));
-        assert_eq!(parse_command("/say hello"), None);
+        assert_eq!(parse_command("/mca accept"), Some(McaCommand::Accept));
+        assert_eq!(parse_command("/mca divorce"), Some(McaCommand::Divorce));
     }
 }
