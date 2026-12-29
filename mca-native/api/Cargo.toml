@@ -1,6 +1,6 @@
 [package]
 name = "mod-mca"
-version = "0.7.0-alpha.1"
+version = "0.7.0-alpha.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Adaptador Horizon mod_api::Hooks para Minecraft Comes Alive (26.3)."

@@ -1,6 +1,6 @@
 id = "mca"
 name = "Minecraft Comes Alive (Horizon)"
-version = "0.7.0-alpha.1"
+version = "0.7.0-alpha.2"
 description = "Port fiel 1:1 de Minecraft Comes Alive Reborn 8.2.3+26.3 para Horizon 26.3 (Genética/Ojos/Paletas/Rasgos 1:1 + Fase 5B: Inventario, Editor, Tareas y Guardias)."
 authors = ["horizon-mca", "MCA Reborn contributors (GPL-3.0)"]
 api = "0.2"
