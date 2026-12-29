@@ -12,7 +12,7 @@ HORIZON_COMMIT = "9f42064c11efe7ef3e5ed2baad7ddc2a3b36eea0"
 MIXINS_COMMIT = "0000000000000000000000000000000000000000"
 GAME_VERSION = "26.3"
 MOD_ID = "mca"
-MOD_VERSION = "0.5.1-alpha.0"
+MOD_VERSION = "0.5.2-alpha.0"
 
 INCLUDE_EXTS = {".rs", ".toml", ".json", ".txt", ".md"}
 INCLUDE_NAMES = {".gitignore", "horizon-mixin.toml", "Cargo.toml"}

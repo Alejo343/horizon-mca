@@ -18,7 +18,7 @@ mod renderer;
 mod ui;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,7 @@ use mca_core::{
     ServerToClient, decode_message, encode_message, parse_command, uuid_hex,
 };
 
-use crate::ui::{InteractUiState, MOD_SCREEN_ID, PendingClientAction, ScreenPage};
+use crate::ui::{InteractUiState, KeyResult, MOD_SCREEN_ID, PendingClientAction, ScreenPage};
 
 const LISTENER_NAMES: &str = "mca:names";
 const LISTENER_CLOTHING: &str = "mca:clothing";
@@ -105,8 +105,6 @@ struct McaMod {
     client_ui: RwLock<Option<InteractUiState>>,
     /// Cola de acciones cliente encoladas desde hooks `&dyn Host` y drenadas en `frame`.
     pending_client: Mutex<Vec<PendingClientAction>>,
-    /// Indica si `mca:textures/gui.png` ya se subió a `MOD_IMAGE_SPRITE` en el cliente.
-    gui_atlas_uploaded: AtomicBool,
 }
 
 fn is_mca_villager_kind(kind: &str) -> bool {
@@ -137,6 +135,33 @@ fn apply_visible_name(host: &mut dyn Host, entity_id: u32, name: &str) {
             ("CustomNameVisible".into(), Tag::Byte(1)),
         ]
         .into();
+        let _ = host.entity_merge_nbt(entity_ref, nbt);
+    }
+}
+
+/// Detiene al aldeano y lo gira mirando directamente al jugador mientras `InteractScreen` está abierto
+/// (equivalente a `InteractTask.java` en MCA Reborn).
+fn hold_villager_for_interaction(host: &mut dyn Host, entity_id: u32, player_pos: [f64; 3]) {
+    let Some(entity_ref) = host.entity(entity_id) else {
+        return;
+    };
+    if let Some(vpos) = host.entity_position(entity_ref) {
+        let dx = player_pos[0] - vpos[0];
+        let dz = player_pos[2] - vpos[2];
+        if dx * dx + dz * dz > 1e-4 {
+            let yaw = (-dx).atan2(dz).to_degrees() as f32;
+            let _ = host.entity_set_rotation(entity_ref, yaw, 0.0);
+            let _ = host.entity_set_head_yaw(entity_ref, yaw);
+        }
+    }
+    let nbt: Compound = [("NoAI".into(), Tag::Byte(1))].into();
+    let _ = host.entity_merge_nbt(entity_ref, nbt);
+}
+
+/// Libera al aldeano para que vuelva a caminar normalmente al cerrar la interacción.
+fn release_villager_from_interaction(host: &mut dyn Host, entity_id: u32) {
+    if let Some(entity_ref) = host.entity(entity_id) {
+        let nbt: Compound = [("NoAI".into(), Tag::Byte(0))].into();
         let _ = host.entity_merge_nbt(entity_ref, nbt);
     }
 }
@@ -571,6 +596,7 @@ impl McaMod {
                 if let Ok(mut armed) = self.trade_armed.write() {
                     armed.insert(player_uuid, (entity_id, Instant::now()));
                 }
+                release_villager_from_interaction(host, entity_id);
                 if via_chest_menu {
                     host.close_menu(player_uuid);
                 } else {
@@ -760,12 +786,18 @@ impl Hooks for McaMod {
         host.tell(event.player, Text::literal(msg));
     }
 
-    fn player_logged_out(&self, _host: &mut dyn Host, event: &mut PlayerLoggedOutEvent<'_>) {
+    fn player_logged_out(&self, host: &mut dyn Host, event: &mut PlayerLoggedOutEvent<'_>) {
         if let Ok(mut set) = self.native_clients.write() {
             set.remove(&event.player);
         }
-        if let Ok(mut map) = self.active_interactions.write() {
-            map.remove(&event.player);
+        let released = self
+            .active_interactions
+            .write()
+            .ok()
+            .and_then(|mut map| map.remove(&event.player))
+            .map(|s| s.entity_id);
+        if let Some(eid) = released {
+            release_villager_from_interaction(host, eid);
         }
         if let Ok(mut map) = self.last_interacted.write() {
             map.remove(&event.player);
@@ -781,6 +813,8 @@ impl Hooks for McaMod {
         event: &mut EntityJoinLevelEvent<'_>,
     ) -> Flow {
         if is_mca_villager_kind(event.kind) {
+            // Garantizar que ningún aldeano quede con NoAI tras un reinicio inesperado del servidor.
+            release_villager_from_interaction(host, event.entity);
             let pos_mix = (event.pos[0].to_bits())
                 ^ (event.pos[1].to_bits().rotate_left(13))
                 ^ (event.pos[2].to_bits().rotate_left(29));
@@ -931,6 +965,7 @@ impl Hooks for McaMod {
             .is_some_and(|set| set.contains(&player.uuid));
 
         if is_native {
+            hold_villager_for_interaction(host, entity_id, player.position);
             if let Ok(mut map) = self.active_interactions.write() {
                 map.insert(
                     player.uuid,
@@ -1029,26 +1064,23 @@ impl Hooks for McaMod {
         }
     }
 
-    fn menu_closed(&self, _host: &mut dyn Host, event: &mut MenuClosedEvent) {
-        if let Ok(mut map) = self.active_interactions.write()
-            && map
+    fn menu_closed(&self, host: &mut dyn Host, event: &mut MenuClosedEvent) {
+        let released = self.active_interactions.write().ok().and_then(|mut map| {
+            if map
                 .get(&event.uuid)
                 .is_some_and(|s| s.chest_window == Some(event.window))
-        {
-            map.remove(&event.uuid);
+            {
+                map.remove(&event.uuid).map(|s| s.entity_id)
+            } else {
+                None
+            }
+        });
+        if let Some(eid) = released {
+            release_villager_from_interaction(host, eid);
         }
     }
 
     fn frame(&self, host: &mut dyn Host, _event: &mut FrameEvent) {
-        // Subir `mca:textures/gui.png` al slot `MOD_IMAGE_SPRITE` una sola vez cuando se abre la UI.
-        if !self.gui_atlas_uploaded.load(Ordering::Relaxed)
-            && host.mod_screen() == Some(MOD_SCREEN_ID)
-            && let Some(tex) = host.client_texture("mca:textures/gui.png")
-            && host.mod_image(tex.width, tex.height, &tex.rgba)
-        {
-            self.gui_atlas_uploaded.store(true, Ordering::Relaxed);
-        }
-
         let actions: Vec<PendingClientAction> = {
             let Ok(mut q) = self.pending_client.lock() else {
                 return;
@@ -1110,8 +1142,7 @@ impl Hooks for McaMod {
             return;
         };
         if let Some(state) = guard.as_ref() {
-            let has_atlas = self.gui_atlas_uploaded.load(Ordering::Relaxed);
-            ui::render_interact_screen(host, event.batch, event.screen, state, has_atlas);
+            ui::render_interact_screen(host, event.batch, event.screen, state);
         }
     }
 
@@ -1145,18 +1176,24 @@ impl Hooks for McaMod {
         if event.screen.id != "mod" || host.mod_screen() != Some(MOD_SCREEN_ID) {
             return Flow::Continue;
         }
-        let action = {
+        let decision = {
             let Ok(mut guard) = self.client_ui.write() else {
-                return Flow::Cancel;
+                return Flow::Continue;
             };
-            guard
-                .as_mut()
-                .and_then(|state| ui::handle_key(state, event.key, event.repeat))
+            match guard.as_mut() {
+                Some(state) => ui::handle_key(state, event.key, event.repeat),
+                None => KeyResult::PassThrough,
+            }
         };
-        if let Some(act) = action {
-            self.queue_client_action(act);
+        match decision {
+            KeyResult::PassThrough => Flow::Continue,
+            KeyResult::Consume(act) => {
+                if let Some(a) = act {
+                    self.queue_client_action(a);
+                }
+                Flow::Cancel
+            }
         }
-        Flow::Cancel
     }
 
     fn register_commands(&self, _host: &mut dyn Host, event: &mut RegisterCommandsEvent<'_>) {
@@ -1597,6 +1634,7 @@ impl Hooks for McaMod {
                 self.handle_villager_command(host, event.player, entity_id, &command, false);
             }
             ClientToServer::CloseInteract { entity_id } => {
+                release_villager_from_interaction(host, entity_id);
                 if let Ok(mut map) = self.active_interactions.write()
                     && map
                         .get(&event.player)

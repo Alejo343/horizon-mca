@@ -18,10 +18,18 @@ use mca_core::villager::{RelationshipState, VillagerData};
 
 /// Identificador propietario de la pantalla modal en Horizon (`host.mod_screen_open`).
 pub const MOD_SCREEN_ID: &str = "mca";
-/// Nombre del slot de imagen dinámica en el atlas GUI de Horizon (`MOD_IMAGE_SPRITE`).
-pub const MOD_IMAGE_SPRITE: &str = "horizon/modimage";
+/// Sprite empaquetado automáticamente por Horizon desde `assets/mca/textures/gui/mca_icons.png`.
+pub const MCA_ICONS_SPRITE: &str = "mca:gui/mca_icons";
 /// Escala de íconos exacta de `AbstractDynamicScreen.iconScale = 1.5f`.
 const ICON_SCALE: f32 = 1.5;
+
+/// Resultado del manejo de teclado en `InteractScreen`.
+pub enum KeyResult {
+    /// Dejar pasar la tecla a Horizon (p. ej. `Escape` cierra `Screen::Mod` nativamente).
+    PassThrough,
+    /// Consumir la tecla y opcionalmente encolar una acción cliente.
+    Consume(Option<PendingClientAction>),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenPage {
@@ -111,6 +119,7 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                 rect: [right_x, top_y + 22.0, 80.0, 20.0],
                 active: true,
             });
+            let mut next_row = 2.0;
             if state.can_trade {
                 out.push(McaButtonRect {
                     id: "trade",
@@ -118,7 +127,14 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                     rect: [right_x, top_y + 44.0, 80.0, 20.0],
                     active: true,
                 });
+                next_row = 3.0;
             }
+            out.push(McaButtonRect {
+                id: "close",
+                label: "Cerrar",
+                rect: [right_x, top_y + next_row * 22.0 + 6.0, 80.0, 20.0],
+                active: true,
+            });
         }
         ScreenPage::Interact => {
             // Exactamente `assets/mca/api/gui/interact.json`
@@ -134,6 +150,7 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                 rect: [right_x, top_y, 80.0, 20.0],
                 active: !state.in_gift_mode,
             });
+            let mut next_row = 1.0;
             if state.can_trade {
                 out.push(McaButtonRect {
                     id: "trade",
@@ -141,14 +158,27 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                     rect: [right_x, top_y + 22.0, 80.0, 20.0],
                     active: !state.in_gift_mode,
                 });
+                next_row = 2.0;
             }
+            out.push(McaButtonRect {
+                id: "close",
+                label: "Cerrar",
+                rect: [right_x, top_y + next_row * 22.0 + 6.0, 80.0, 20.0],
+                active: true,
+            });
         }
         ScreenPage::Dialogue => {
-            // Botón volver al menú principal arriba a la derecha
+            // Botón volver al menú principal arriba a la derecha + Cerrar
             out.push(McaButtonRect {
                 id: "back",
                 label: "<",
                 rect: [rx + rw - 113.0, top_y, 20.0, 20.0],
+                active: true,
+            });
+            out.push(McaButtonRect {
+                id: "close",
+                label: "Cerrar",
+                rect: [right_x, top_y, 80.0, 20.0],
                 active: true,
             });
         }
@@ -219,22 +249,23 @@ fn draw_mca_icon(
     host: &dyn Host,
     batch: &mut HudBatch,
     key: &str,
-    has_gui_atlas: bool,
     fallback_rgb: u32,
 ) -> [f32; 4] {
     let spec = icon_spec(key);
     let size = 16.0 * ICON_SCALE;
     let dst = [spec.x, spec.y, size, size];
-    if has_gui_atlas {
-        let _ = host.sprite(
-            batch,
-            MOD_IMAGE_SPRITE,
-            [spec.u, spec.v, 16.0, 16.0],
-            dst,
-        );
-    } else {
+    if !host.sprite(
+        batch,
+        MCA_ICONS_SPRITE,
+        [spec.u, spec.v, 16.0, 16.0],
+        dst,
+    ) {
         host.fill(batch, dst, 0xCC18_1C28);
-        host.fill(batch, [dst[0] + 4.0, dst[1] + 4.0, size - 8.0, size - 8.0], 0xFF00_0000 | fallback_rgb);
+        host.fill(
+            batch,
+            [dst[0] + 4.0, dst[1] + 4.0, size - 8.0, size - 8.0],
+            0xFF00_0000 | fallback_rgb,
+        );
     }
     dst
 }
@@ -276,7 +307,6 @@ pub fn render_interact_screen(
     batch: &mut HudBatch,
     screen: &NativeScreenView<'_>,
     state: &InteractUiState,
-    has_gui_atlas: bool,
 ) {
     let [rx, ry, rw, rh] = screen.rect;
     let mouse = screen.mouse;
@@ -352,7 +382,7 @@ pub fn render_interact_screen(
         );
     }
 
-    // 2. Íconos pixel-art originales de `textures/gui.png` (`InteractScreen.drawIcons`)
+    // 2. Íconos pixel-art originales de `textures/gui/mca_icons.png` (`InteractScreen.drawIcons`)
     let heart_key = if state.player_hearts < 0 {
         "blackHeart"
     } else if state.player_hearts >= 100 {
@@ -360,15 +390,15 @@ pub fn render_interact_screen(
     } else {
         "redHeart"
     };
-    let heart_rect = draw_mca_icon(host, batch, heart_key, has_gui_atlas, 0xE24E78);
+    let heart_rect = draw_mca_icon(host, batch, heart_key, 0xE24E78);
 
     let marriage_key = state.relationship.icon_key();
-    let marriage_rect = draw_mca_icon(host, batch, marriage_key, has_gui_atlas, 0xF2C14E);
+    let marriage_rect = draw_mca_icon(host, batch, marriage_key, 0xF2C14E);
 
-    let genes_rect = draw_mca_icon(host, batch, "genes", has_gui_atlas, 0x56B8D6);
+    let genes_rect = draw_mca_icon(host, batch, "genes", 0x56B8D6);
 
     let analysis_rect = if state.last_analysis.is_some() {
-        Some(draw_mca_icon(host, batch, "analysis", has_gui_atlas, 0x7FD67F))
+        Some(draw_mca_icon(host, batch, "analysis", 0x7FD67F))
     } else {
         None
     };
@@ -544,6 +574,9 @@ pub fn handle_click(
                         command: "trade".to_owned(),
                     }));
                 }
+                "close" => {
+                    return Some(PendingClientAction::CloseScreen);
+                }
                 _ => {}
             }
         }
@@ -573,26 +606,35 @@ pub fn handle_click(
     None
 }
 
-/// Procesa teclas en `InteractScreen` (`Escape` sale de modo regalo o cierra, `Enter` regala en modo regalo).
-pub fn handle_key(state: &mut InteractUiState, key: &str, repeat: bool) -> Option<PendingClientAction> {
-    if key.eq_ignore_ascii_case("Escape") {
+/// Procesa teclas en `InteractScreen` usando los nombres reales de `keybinds::key_name`
+/// (`key.keyboard.escape`, `key.keyboard.e`, `key.keyboard.enter`, `key.keyboard.keypad.enter`).
+pub fn handle_key(state: &mut InteractUiState, key: &str, repeat: bool) -> KeyResult {
+    let k = key.to_ascii_lowercase();
+    let is_escape = k == "key.keyboard.escape" || k == "escape";
+    let is_e = k == "key.keyboard.e" || k == "e";
+    let is_enter = k == "key.keyboard.enter"
+        || k == "key.keyboard.keypad.enter"
+        || k == "enter"
+        || k == "numpadenter";
+
+    if is_escape {
         if state.in_gift_mode {
             state.in_gift_mode = false;
-            return None;
+            return KeyResult::Consume(None);
         }
-        return Some(PendingClientAction::CloseScreen);
+        // Dejar pasar Escape a Horizon para que `close_mod_screen()` cierre la pantalla al instante.
+        return KeyResult::PassThrough;
     }
-    if key.eq_ignore_ascii_case("E") && !state.in_gift_mode {
-        return Some(PendingClientAction::CloseScreen);
+    if is_e && !state.in_gift_mode {
+        return KeyResult::Consume(Some(PendingClientAction::CloseScreen));
     }
-    if state.in_gift_mode
-        && !repeat
-        && (key.eq_ignore_ascii_case("Enter") || key.eq_ignore_ascii_case("NumpadEnter"))
-    {
-        return Some(PendingClientAction::Send(ClientToServer::VillagerCommand {
-            entity_id: state.entity_id,
-            command: "gift".to_owned(),
-        }));
+    if state.in_gift_mode && !repeat && is_enter {
+        return KeyResult::Consume(Some(PendingClientAction::Send(
+            ClientToServer::VillagerCommand {
+                entity_id: state.entity_id,
+                command: "gift".to_owned(),
+            },
+        )));
     }
-    None
+    KeyResult::Consume(None)
 }

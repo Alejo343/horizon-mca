@@ -366,6 +366,13 @@ def import_content(upstream_root: Path, out_content: Path) -> None:
     #    `"mca:entity/mca/..."` en `draw_model_part`).
     for folder in ["api", "blockstates", "lang", "models", "particles", "sounds", "textures"]:
         counts[f"assets/{folder}"] = copy_tree(src_assets / folder, dst_assets / folder)
+    # Exponer `textures/gui.png` dentro de `textures/gui/` para que Horizon lo empaque
+    # automáticamente en el atlas GUI como `"mca:gui/mca_icons"` (usado en `InteractScreen`).
+    gui_png = src_assets / "textures" / "gui.png"
+    if gui_png.exists():
+        (dst_assets / "textures" / "gui").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(gui_png, dst_assets / "textures" / "gui" / "mca_icons.png")
+        counts["assets/gui_mca_icons"] = 1
     entity_mca_dst = dst_assets / "textures" / "entity" / "mca"
     mirrored_skins = 0
     for sub in ["skin", "face/normal", "hair", "layered_hair", "clothing/normal"]:
