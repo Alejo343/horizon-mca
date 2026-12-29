@@ -29,7 +29,7 @@ use horizon_client::mod_api::{
     NetFromClientEvent, NetFromServerEvent, ParticleOptions, ParticleType, PerformCommandEvent,
     PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerStartTrackingEvent, PlayerStopTrackingEvent,
     RegisterCommandsEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
-    ScreenRenderPostEvent, ServerReloadListenerApplyEvent, StackData, Tag, Text,
+    ScreenRenderPostEvent, ServerReloadListenerApplyEvent, StackData, Tag, Text, TickEvent,
 };
 use mca_core::catalog::{McaCatalog, Rng64};
 use mca_core::interaction::{
@@ -88,6 +88,15 @@ struct ActiveInteraction {
     chest_window: Option<i32>,
 }
 
+#[derive(Clone, Debug)]
+struct PendingChestOpen {
+    player_uuid: u128,
+    player_name: String,
+    is_creative: bool,
+    entity_id: u32,
+    held_item: Option<(String, u32)>,
+}
+
 #[derive(Default)]
 struct McaMod {
     next_nonce: AtomicU64,
@@ -97,6 +106,8 @@ struct McaMod {
     native_clients: RwLock<HashSet<u128>>,
     /// Sesiones de interacción activas en servidor.
     active_interactions: RwLock<HashMap<u128, ActiveInteraction>>,
+    /// Cola diferida 1 tick para abrir menús cofre (Horizon no permite `open_menu` dentro de `interact_entity`).
+    pending_chest_opens: Mutex<Vec<PendingChestOpen>>,
     /// Ventana temporal para abrir el comercio vanilla al pulsar `Comerciar` en `InteractScreen`.
     trade_armed: RwLock<HashMap<u128, (u32, Instant)>>,
     /// Caché cliente de aldeanos visibles para render humanoide 64x64.
@@ -991,7 +1002,44 @@ impl Hooks for McaMod {
                 let _ = host.net_send_to_player(player.uuid, CHANNEL_S2C, &bytes);
             }
         } else {
-            // Respaldo universal para Starling (Android) y clientes sin mod nativo
+            // Respaldo universal para Starling (Android) y clientes sin mod nativo:
+            // Horizon prohíbe `open_menu` mientras el estado del jugador está cargado en `interact_entity`,
+            // así que lo encolamos para abrirlo en el siguiente `tick` (50 ms después).
+            hold_villager_for_interaction(host, entity_id, player.position);
+            if let Ok(mut q) = self.pending_chest_opens.lock() {
+                q.push(PendingChestOpen {
+                    player_uuid: player.uuid,
+                    player_name: player.name.clone(),
+                    is_creative: player.game_mode == 1,
+                    entity_id,
+                    held_item,
+                });
+            }
+        }
+
+        Flow::Cancel
+    }
+
+    fn tick(&self, host: &mut dyn Host, _event: &mut TickEvent) {
+        let pending: Vec<PendingChestOpen> = {
+            let Ok(mut q) = self.pending_chest_opens.lock() else {
+                return;
+            };
+            if q.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *q)
+        };
+
+        for req in pending {
+            let holder = Holder::Entity(req.entity_id);
+            let Ok(Some(data)) = VILLAGER_DATA.get_existing(host, holder) else {
+                release_villager_from_interaction(host, req.entity_id);
+                continue;
+            };
+            let viewer = uuid_hex(req.player_uuid);
+            let hearts = data.hearts_for(&viewer);
+            let held_id = req.held_item.as_ref().map(|(id, _)| id.clone());
             let title = format!(
                 "MCA: {} ({}, {}♥)",
                 data.name,
@@ -999,22 +1047,24 @@ impl Hooks for McaMod {
                 hearts
             );
             let items = build_starling_chest_items(&data, hearts, &viewer, held_id.as_deref());
-            let window_id = host.open_menu(player.uuid, 3, Text::literal(title), items);
-            if let Ok(mut map) = self.active_interactions.write() {
-                map.insert(
-                    player.uuid,
-                    ActiveInteraction {
-                        entity_id,
-                        player_name: player.name.clone(),
-                        is_creative: player.game_mode == 1,
-                        held_item,
-                        chest_window: window_id,
-                    },
-                );
+            let window_id = host.open_menu(req.player_uuid, 3, Text::literal(title), items);
+            if window_id.is_some() {
+                if let Ok(mut map) = self.active_interactions.write() {
+                    map.insert(
+                        req.player_uuid,
+                        ActiveInteraction {
+                            entity_id: req.entity_id,
+                            player_name: req.player_name,
+                            is_creative: req.is_creative,
+                            held_item: req.held_item,
+                            chest_window: window_id,
+                        },
+                    );
+                }
+            } else {
+                release_villager_from_interaction(host, req.entity_id);
             }
         }
-
-        Flow::Cancel
     }
 
     fn menu_clicked(&self, host: &mut dyn Host, event: &mut MenuClickedEvent) {
