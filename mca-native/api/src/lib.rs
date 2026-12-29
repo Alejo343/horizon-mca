@@ -428,8 +428,8 @@ fn read_entity_health(host: &mut dyn Host, entity_id: u32) -> f32 {
         return 20.0;
     };
     match nbt.get(&"Health".into()) {
-        Some(Tag::Float(hp)) => *hp,
-        Some(Tag::Double(hp)) => *hp as f32,
+        Some(Tag::Float(bits)) => f32::from_bits(*bits),
+        Some(Tag::Double(bits)) => f64::from_bits(*bits) as f32,
         Some(Tag::Int(hp)) => *hp as f32,
         _ => 20.0,
     }

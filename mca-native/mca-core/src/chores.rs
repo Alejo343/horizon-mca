@@ -91,7 +91,7 @@ pub struct StoredStack {
     pub item: String,
     pub count: u32,
     #[serde(default)]
-    pub damage: i32,
+    pub damage: u32,
 }
 
 impl StoredStack {
