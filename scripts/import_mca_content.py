@@ -6,6 +6,8 @@ al formato Content Mod (.hmod API 0.2) de Horizon 26.3 (resourcepack 97.1, datap
 import argparse
 import json
 import shutil
+import struct
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -214,6 +216,123 @@ def convert_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _decode_png_rgba(path: Path) -> tuple[int, int, list[list[tuple[int, int, int, int]]]]:
+    data = path.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", f"Not a PNG: {path}"
+    pos = 8
+    idat = bytearray()
+    w = h = color_type = 0
+    palette: list[tuple[int, int, int]] | None = None
+    trns: bytes | None = None
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        chunk = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            w, h, _bit_depth, color_type = struct.unpack(">IIBB", chunk[:10])
+        elif ctype == b"PLTE":
+            palette = [tuple(chunk[i : i + 3]) for i in range(0, len(chunk), 3)]
+        elif ctype == b"tRNS":
+            trns = chunk
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+    raw = zlib.decompress(bytes(idat))
+    bpp = {6: 4, 2: 3, 3: 1, 4: 2, 0: 1}[color_type]
+    stride = w * bpp
+    out = bytearray(w * h * bpp)
+
+    def paeth(a: int, b: int, c: int) -> int:
+        p = a + b - c
+        pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+        return a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+
+    i = 0
+    for y in range(h):
+        ft = raw[i]
+        i += 1
+        for x in range(stride):
+            v = raw[i]
+            i += 1
+            a = out[y * stride + x - bpp] if x >= bpp else 0
+            b = out[(y - 1) * stride + x] if y > 0 else 0
+            c = out[(y - 1) * stride + x - bpp] if (x >= bpp and y > 0) else 0
+            if ft == 1:
+                v = (v + a) & 0xFF
+            elif ft == 2:
+                v = (v + b) & 0xFF
+            elif ft == 3:
+                v = (v + ((a + b) >> 1)) & 0xFF
+            elif ft == 4:
+                v = (v + paeth(a, b, c)) & 0xFF
+            out[y * stride + x] = v
+
+    pixels: list[list[tuple[int, int, int, int]]] = []
+    for y in range(h):
+        row: list[tuple[int, int, int, int]] = []
+        for x in range(w):
+            off = y * stride + x * bpp
+            if color_type == 6:
+                row.append((out[off], out[off + 1], out[off + 2], out[off + 3]))
+            elif color_type == 2:
+                row.append((out[off], out[off + 1], out[off + 2], 255))
+            elif color_type == 3 and palette is not None:
+                idx = out[off]
+                r, g, b = palette[idx]
+                a = trns[idx] if (trns is not None and idx < len(trns)) else 255
+                row.append((r, g, b, a))
+            else:
+                v = out[off]
+                a = out[off + 1] if bpp == 2 else 255
+                row.append((v, v, v, a))
+        pixels.append(row)
+    return w, h, pixels
+
+
+def _encode_png_rgba(path: Path, w: int, h: int, pixels: list[list[tuple[int, int, int, int]]]) -> None:
+    rows = bytearray()
+    for y in range(h):
+        rows.append(0)
+        for r, g, b, a in pixels[y]:
+            rows.extend((r, g, b, a))
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), 9)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+
+
+def split_face_chroma_key(face_dir: Path) -> int:
+    """Separa el verde chroma-key (0, G, 0) del iris en `<id>_sclera.png` + `<id>_iris.png`."""
+    generated = 0
+    for png in sorted(face_dir.glob("*.png")):
+        if png.stem == "blink" or png.stem.endswith("_sclera") or png.stem.endswith("_iris"):
+            continue
+        w, h, px = _decode_png_rgba(png)
+        sclera: list[list[tuple[int, int, int, int]]] = []
+        iris: list[list[tuple[int, int, int, int]]] = []
+        for row in px:
+            s_row: list[tuple[int, int, int, int]] = []
+            i_row: list[tuple[int, int, int, int]] = []
+            for r, g, b, a in row:
+                # MCA pinta el iris en verde puro (r <= 15, g >= 80, b <= 15).
+                if a > 0 and r <= 15 and b <= 15 and g >= 80:
+                    s_row.append((0, 0, 0, 0))
+                    i_row.append((g, g, g, a))
+                else:
+                    s_row.append((r, g, b, a))
+                    i_row.append((0, 0, 0, 0))
+            sclera.append(s_row)
+            iris.append(i_row)
+        _encode_png_rgba(face_dir / f"{png.stem}_sclera.png", w, h, sclera)
+        _encode_png_rgba(face_dir / f"{png.stem}_iris.png", w, h, iris)
+        png.unlink()
+        generated += 2
+    return generated
+
+
 def copy_tree(src: Path, dst: Path) -> int:
     if not src.exists():
         return 0
@@ -252,6 +371,7 @@ def import_content(upstream_root: Path, out_content: Path) -> None:
     for sub in ["skin", "face/normal", "hair", "layered_hair", "clothing/normal"]:
         mirrored_skins += copy_tree(src_assets / "skins" / sub, entity_mca_dst / sub)
     counts["assets/entity_mca_skins"] = mirrored_skins
+    counts["assets/face_split_pngs"] = split_face_chroma_key(entity_mca_dst / "face" / "normal")
     if (src_assets / "sounds.json").exists():
         shutil.copy2(src_assets / "sounds.json", dst_assets / "sounds.json")
         counts["assets/sounds.json"] = 1

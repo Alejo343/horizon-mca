@@ -313,6 +313,25 @@ impl Genetics {
         let b = (155.0 * (1.0 - e * 0.90) - p * 45.0).clamp(14.0, 200.0) as u32;
         (r << 16) | (g << 8) | b
     }
+
+    /// Color genético del iris (`0xRRGGBB`): marrón oscuro, castaño, avellana, miel, azul, gris o verde.
+    pub fn eye_rgb(&self) -> u32 {
+        // Paleta natural ponderada por melanina/eumelanina/feomelanina.
+        const PALETTE: &[u32] = &[
+            0x3B2314, // marrón oscuro
+            0x5C381E, // castaño cálido
+            0x7A4E28, // avellana
+            0x8E6B2E, // miel / ámbar
+            0x2E6B9E, // azul profundo
+            0x4A90C8, // azul claro
+            0x5E7382, // gris azulado
+            0x3D7A4A, // verde bosque
+        ];
+        let mix = (self.eumelanin * 0.45 + self.pheomelanin * 0.35 + self.melanin * 0.20)
+            .clamp(0.0, 0.9999);
+        let idx = ((mix * (PALETTE.len() as f32)) as usize).min(PALETTE.len() - 1);
+        PALETTE[idx]
+    }
 }
 
 /// Apariencia sincronizada al cliente para el render humanoide (Fase 3).
@@ -320,15 +339,15 @@ impl Genetics {
 pub struct Appearance {
     pub clothing: String,
     #[serde(default)]
+    pub hair_base: Option<String>,
+    #[serde(default)]
     pub hair_back: Option<String>,
+    #[serde(default)]
+    pub hair_front: Option<String>,
     #[serde(default)]
     pub hair_bangs: Option<String>,
     #[serde(default)]
-    pub hair_sides: Option<String>,
-    #[serde(default)]
-    pub hair_top: Option<String>,
-    #[serde(default)]
-    pub hair_overlay: Option<String>,
+    pub hair_extra: Option<String>,
     #[serde(default)]
     pub eye_style: u8,
 }
@@ -440,15 +459,16 @@ impl VillagerData {
 
         let appearance = Appearance {
             clothing: catalog.pick_clothing(gender, profession, &mut rng),
+            // `base` cubre siempre coronilla y laterales del cráneo; si no se cargó, `hair_sprites()` aporta estilo completo.
+            hair_base: pick_opt(&catalog.hair_layers.base, 1.0, &mut rng),
             hair_back: pick_opt(
                 &catalog.hair_layers.back,
-                if gender == Gender::Female { 0.85 } else { 0.35 },
+                if gender == Gender::Female { 0.90 } else { 0.45 },
                 &mut rng,
             ),
+            hair_front: pick_opt(&catalog.hair_layers.front, 0.85, &mut rng),
             hair_bangs: pick_opt(&catalog.hair_layers.bangs, 0.80, &mut rng),
-            hair_sides: pick_opt(&catalog.hair_layers.sides, 0.70, &mut rng),
-            hair_top: pick_opt(&catalog.hair_layers.top, 0.90, &mut rng),
-            hair_overlay: pick_opt(&catalog.hair_layers.overlay, 0.25, &mut rng),
+            hair_extra: pick_opt(&catalog.hair_layers.extra, 0.25, &mut rng),
             eye_style: (rng.next_u64() % 11) as u8,
         };
 
@@ -525,12 +545,27 @@ impl VillagerData {
         }
     }
 
-    /// Sprite de cara/ojos (con soporte de parpadeo `blink`).
-    pub fn face_sprite(&self, blinking: bool) -> String {
+    /// Sprite de esclerótica/cejas/pestañas (sin iris verde chroma).
+    pub fn face_sclera_sprite(&self, blinking: bool) -> String {
         if blinking {
             "mca:entity/mca/face/normal/blink".to_owned()
         } else {
-            format!("mca:entity/mca/face/normal/{}", self.appearance.eye_style % 11)
+            format!(
+                "mca:entity/mca/face/normal/{}_sclera",
+                self.appearance.eye_style % 11
+            )
+        }
+    }
+
+    /// Sprite del iris en escala de grises listo para teñir con `genetics.eye_rgb()`.
+    pub fn face_iris_sprite(&self, blinking: bool) -> Option<String> {
+        if blinking {
+            None
+        } else {
+            Some(format!(
+                "mca:entity/mca/face/normal/{}_iris",
+                self.appearance.eye_style % 11
+            ))
         }
     }
 
@@ -545,27 +580,44 @@ impl VillagerData {
         skin_path_to_sprite(&self.appearance.clothing)
     }
 
-    /// Lista ordenada de sprites de capas de cabello (respaldo a `hair/{male,female}/N` si no hay capas).
+    /// Lista ordenada de sprites de cabello que garantizan cobertura completa del cráneo y espalda.
     pub fn hair_sprites(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(5);
+        let mut out = Vec::with_capacity(6);
+        // Auto-reparación para aldeanos guardados antes de v0.4.0-alpha.1 (sin `hair_base`):
+        // usar un peinado completo de `hair/{male,female}/N` garantiza coronilla + lados + nuca.
+        if self.appearance.hair_base.is_none() {
+            const MALE_IDS: &[u32] = &[
+                0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24,
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+            ];
+            const FEMALE_IDS: &[u32] = &[
+                0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24,
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+            ];
+            let (folder, pool) = match self.gender {
+                Gender::Male => ("male", MALE_IDS),
+                Gender::Female => ("female", FEMALE_IDS),
+            };
+            let hash = self
+                .name
+                .bytes()
+                .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+            let idx = pool[(hash.wrapping_add((self.genetics.eumelanin * 97.0) as u32) as usize)
+                % pool.len()];
+            out.push(format!("mca:entity/mca/hair/{folder}/{idx}"));
+            return out;
+        }
+
         for opt in [
+            &self.appearance.hair_base,
             &self.appearance.hair_back,
-            &self.appearance.hair_sides,
-            &self.appearance.hair_top,
+            &self.appearance.hair_front,
             &self.appearance.hair_bangs,
-            &self.appearance.hair_overlay,
+            &self.appearance.hair_extra,
         ] {
             if let Some(p) = opt {
                 out.push(skin_path_to_sprite(p));
             }
-        }
-        if out.is_empty() {
-            let idx = ((self.genetics.eumelanin * 24.0) as u32) % 24;
-            let folder = match self.gender {
-                Gender::Male => "male",
-                Gender::Female => "female",
-            };
-            out.push(format!("mca:entity/mca/hair/{folder}/{idx}"));
         }
         out
     }

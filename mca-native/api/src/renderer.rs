@@ -20,7 +20,8 @@ struct HumanoidTemplates {
     face_head: ModelPart,
     wide_clothing: ModelPart,
     slim_clothing: ModelPart,
-    hair_overlay: ModelPart,
+    wide_hair: ModelPart,
+    slim_hair: ModelPart,
 }
 
 static TEMPLATES: OnceLock<HumanoidTemplates> = OnceLock::new();
@@ -32,7 +33,9 @@ fn templates() -> &'static HumanoidTemplates {
         face_head: build_head_only_layer(0.06, false).bake_root(),
         wide_clothing: build_humanoid_layer(false, 0.14, true).bake_root(),
         slim_clothing: build_humanoid_layer(true, 0.14, true).bake_root(),
-        hair_overlay: build_head_only_layer(0.24, true).bake_root(),
+        // Pelo sobre modelo humanoide completo 64x64 para cubrir cabeza, hat, espalda (body/jacket) y pelo largo.
+        wide_hair: build_humanoid_layer(false, 0.26, true).bake_root(),
+        slim_hair: build_humanoid_layer(true, 0.26, true).bake_root(),
     })
 }
 
@@ -260,12 +263,16 @@ pub fn render_villager(
         return false;
     }
 
-    // 2. Cara y ojos (parpadeo breve cada ~4.5 s desfasado por entity id).
+    // 2. Cara y ojos: esclerótica/cejas en blanco + iris teñido con color genético de ojos.
     let blinking = ((mob.age as i32).wrapping_add((mob.id as i32).wrapping_mul(17))).rem_euclid(90) < 3;
-    let face_sprite = data.face_sprite(blinking);
+    let face_sclera = data.face_sclera_sprite(blinking);
     let mut face_part = tpl.face_head.clone();
     pose_head_only(&mut face_part, mob);
-    let _ = host.draw_model_part(draw, &face_part, &face_sprite, white_tint);
+    let _ = host.draw_model_part(draw, &face_part, &face_sclera, white_tint);
+    if let Some(face_iris) = data.face_iris_sprite(blinking) {
+        let eye_tint = apply_hurt_tint(data.genetics.eye_rgb(), mob.hurt_time);
+        let _ = host.draw_model_part(draw, &face_part, &face_iris, eye_tint);
+    }
 
     // 3. Ropa según profesión y género.
     let clothing_sprite = data.clothing_sprite();
@@ -277,11 +284,15 @@ pub fn render_villager(
     pose_humanoid(&mut clothing_part, mob);
     let _ = host.draw_model_part(draw, &clothing_part, &clothing_sprite, white_tint);
 
-    // 4. Capas de cabello con tinte genético.
+    // 4. Capas de cabello sobre el modelo humanoide completo (cabeza, hat, nuca y pelo largo en espalda).
     let hair_sprites = data.hair_sprites();
     if !hair_sprites.is_empty() {
-        let mut hair_part = tpl.hair_overlay.clone();
-        pose_head_only(&mut hair_part, mob);
+        let mut hair_part = if slim {
+            tpl.slim_hair.clone()
+        } else {
+            tpl.wide_hair.clone()
+        };
+        pose_humanoid(&mut hair_part, mob);
         for sprite in &hair_sprites {
             let _ = host.draw_model_part(draw, &hair_part, sprite, hair_tint);
         }

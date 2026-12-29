@@ -59,14 +59,14 @@ fn default_chance() -> f32 {
     1.0
 }
 
-/// Capas de cabello cargadas desde `data/mca/hair_layers/*.json`.
+/// Capas de cabello cargadas desde `data/mca/hair_layers/{base,back,front,bangs,extra}.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HairLayerPool {
+    pub base: Vec<String>,
     pub back: Vec<String>,
+    pub front: Vec<String>,
     pub bangs: Vec<String>,
-    pub sides: Vec<String>,
-    pub top: Vec<String>,
-    pub overlay: Vec<String>,
+    pub extra: Vec<String>,
 }
 
 /// Definición resumida de un archivo de regalos (`data/mca/gifts/*.json`).
@@ -114,11 +114,11 @@ impl McaCatalog {
     }
 
     pub fn stats(&self) -> CatalogStats {
-        let hair_textures = self.hair_layers.back.len()
+        let hair_textures = self.hair_layers.base.len()
+            + self.hair_layers.back.len()
+            + self.hair_layers.front.len()
             + self.hair_layers.bangs.len()
-            + self.hair_layers.sides.len()
-            + self.hair_layers.top.len()
-            + self.hair_layers.overlay.len();
+            + self.hair_layers.extra.len();
         CatalogStats {
             male_names: self.male_names.len(),
             female_names: self.female_names.len(),
@@ -179,7 +179,7 @@ impl McaCatalog {
         self.female_clothing = female;
     }
 
-    /// Carga capas de pelo desde `data/mca/hair_layers/{back,bangs,sides,top,overlay}.json`.
+    /// Carga capas de pelo desde `data/mca/hair_layers/{base,back,front,bangs,extra}.json`.
     pub fn load_hair_layers(&mut self, files: &[(String, Value)]) {
         let mut pool = HairLayerPool::default();
         for (id, value) in files {
@@ -193,11 +193,11 @@ impl McaCatalog {
             let key = id.rsplit('/').next().unwrap_or(id);
             let key = key.rsplit(':').next().unwrap_or(key);
             match key {
+                "base" => pool.base = textures,
                 "back" => pool.back = textures,
+                "front" => pool.front = textures,
                 "bangs" => pool.bangs = textures,
-                "sides" => pool.sides = textures,
-                "top" => pool.top = textures,
-                "overlay" => pool.overlay = textures,
+                "extra" => pool.extra = textures,
                 _ => {}
             }
         }
