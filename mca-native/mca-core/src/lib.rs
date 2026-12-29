@@ -4,12 +4,16 @@
 //! diálogos, regalos, árbol genealógico, bebés con herencia genética, MoveState y protocolo.
 
 pub mod catalog;
+pub mod chores;
+pub mod eye_genetics;
 pub mod family;
 pub mod interaction;
+pub mod palette;
 pub mod villager;
 
 use serde::{Deserialize, Serialize};
 
+use crate::chores::Chore;
 use crate::family::{FamilyTreeSummary, MoveState};
 use crate::interaction::{Analysis, DialoguePromptData};
 use crate::villager::{Gender, RelationshipState, VillagerData};
@@ -19,7 +23,7 @@ pub const MOD_ID: &str = "mca";
 /// Versión actual del port.
 pub const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Versión de protocolo de red interna de MCA sobre `horizon:mod_net`.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// Canal Cliente -> Servidor sobre `horizon:mod_net`.
 pub const CHANNEL_C2S: &str = "mca:c2s";
@@ -60,6 +64,8 @@ pub enum ServerToClient {
         mother_name: Option<String>,
         can_trade: bool,
         move_state: MoveState,
+        chore: Chore,
+        is_guard: bool,
         held_item: Option<String>,
     },
     /// Muestra una pregunta/opciones del árbol de diálogos (`InteractionDialogueResponse`).
@@ -81,6 +87,8 @@ pub enum ServerToClient {
         spouse_name: Option<String>,
         can_trade: bool,
         move_state: MoveState,
+        chore: Chore,
+        is_guard: bool,
         held_item: Option<String>,
         speech: Option<String>,
         hearts_delta: i32,
@@ -92,6 +100,12 @@ pub enum ServerToClient {
     FamilyTreeView {
         entity_id: u32,
         summary: FamilyTreeSummary,
+    },
+    /// Abre directamente el editor de cabello (`mca:comb`) o ropa (`mca:needle_and_thread`).
+    OpenEditor {
+        entity_id: u32,
+        villager: VillagerData,
+        mode: String,
     },
 }
 
@@ -115,7 +129,10 @@ pub enum ClientToServer {
         question_id: String,
         answer_id: String,
     },
-    /// Ejecuta un botón/comando sobre el aldeano (`InteractionVillagerMessage`: `"gift"`, `"trade"`, `"follow"`, `"stay"`, `"move"`, `"procreate"`, `"divorceConfirm"`).
+    /// Ejecuta un botón/comando sobre el aldeano (`InteractionVillagerMessage`: `"gift"`, `"trade"`,
+    /// `"follow"`, `"stay"`, `"move"`, `"procreate"`, `"divorceConfirm"`, `"inventory"`, `"guard"`,
+    /// `"chore.none"`, `"chore.harvest"`, `"chore.chop"`, `"chore.hunt"`, `"chore.fish"`, `"chore.prospect"`,
+    /// `"edit.hair_next"`, `"edit.hair_color"`, `"edit.clothing_next"`, `"edit.eye_next"`).
     VillagerCommand {
         entity_id: u32,
         command: String,
@@ -182,6 +199,9 @@ pub enum McaCommand {
     Propose(String),
     Accept,
     Divorce,
+    Chore(Chore),
+    Guard,
+    Inventory,
     Help,
 }
 
@@ -236,6 +256,12 @@ pub fn parse_command(raw: &str) -> Option<McaCommand> {
         }
         Some("accept") | Some("aceptar") => Some(McaCommand::Accept),
         Some("divorce") | Some("divorcio") => Some(McaCommand::Divorce),
+        Some("chore") | Some("tarea") => {
+            let arg = parts.next().unwrap_or("none");
+            Some(McaCommand::Chore(Chore::by_command(arg).unwrap_or(Chore::None)))
+        }
+        Some("guard") | Some("guardia") => Some(McaCommand::Guard),
+        Some("inv") | Some("inventory") | Some("inventario") => Some(McaCommand::Inventory),
         Some("help") | None => Some(McaCommand::Help),
         Some(_) => Some(McaCommand::Help),
     }

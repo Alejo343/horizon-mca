@@ -12,12 +12,14 @@ use horizon_client::mod_api::{
     BlockEntityDraw, CubeDeformation, CubeListBuilder, Host, LayerDefinition, MeshDefinition,
     ModelPart, NativeMobRender, PartPose,
 };
-use mca_core::villager::{AgeStage, VillagerData};
+use mca_core::villager::{AgeStage, Trait, VillagerData};
 
 struct HumanoidTemplates {
     wide_skin: ModelPart,
     slim_skin: ModelPart,
     face_head: ModelPart,
+    face_head_right: ModelPart,
+    face_head_left: ModelPart,
     wide_clothing: ModelPart,
     slim_clothing: ModelPart,
     wide_hair: ModelPart,
@@ -31,12 +33,26 @@ fn templates() -> &'static HumanoidTemplates {
         wide_skin: build_humanoid_layer(false, 0.0, false).bake_root(),
         slim_skin: build_humanoid_layer(true, 0.0, false).bake_root(),
         face_head: build_head_only_layer(0.06, false).bake_root(),
+        face_head_right: build_half_head_layer(0.07, false).bake_root(),
+        face_head_left: build_half_head_layer(0.07, true).bake_root(),
         wide_clothing: build_humanoid_layer(false, 0.14, true).bake_root(),
         slim_clothing: build_humanoid_layer(true, 0.14, true).bake_root(),
         // Pelo sobre modelo humanoide completo 64x64 para cubrir cabeza, hat, espalda (body/jacket) y pelo largo.
         wide_hair: build_humanoid_layer(false, 0.26, true).bake_root(),
         slim_hair: build_humanoid_layer(true, 0.26, true).bake_root(),
     })
+}
+
+/// Media cabeza (mitad izquierda o derecha del rostro) para renderizar `HETEROCHROMIA` real (2 colores de iris).
+fn build_half_head_layer(grow: f32, left_half: bool) -> LayerDefinition {
+    let mut mesh = MeshDefinition::new();
+    let root = mesh.root();
+    let (u, ox) = if left_half { (4, 0.0) } else { (0, -4.0) };
+    let head_cubes = CubeListBuilder::create()
+        .tex_offs(u, 0)
+        .add_box_with([ox, -8.0, -4.0], [4.0, 8.0, 8.0], CubeDeformation::new(grow));
+    mesh.add_or_replace_child(root, "head", head_cubes, PartPose::ZERO);
+    LayerDefinition::create(mesh, 64, 64)
 }
 
 /// Construye un modelo humanoide estándar 64x64 (UV idéntico a PlayerModel de Minecraft).
@@ -167,13 +183,16 @@ fn build_head_only_layer(base_grow: f32, include_hat: bool) -> LayerDefinition {
     LayerDefinition::create(mesh, 64, 64)
 }
 
-fn pose_humanoid(part: &mut ModelPart, mob: &NativeMobRender<'_>) {
+fn pose_humanoid(part: &mut ModelPart, mob: &NativeMobRender<'_>, head_scale: f32) {
     part.reset_all_poses();
     let head_y = mob.head_yaw.to_radians();
     let head_x = mob.pitch.to_radians();
     if let Some(head) = part.get_child_mut("head") {
         head.y_rot = head_y;
         head.x_rot = head_x;
+        head.x_scale = head_scale;
+        head.y_scale = head_scale;
+        head.z_scale = head_scale;
     }
 
     let swing = (mob.walk_position * 0.6662).cos() * 1.4 * mob.walk_speed;
@@ -196,12 +215,30 @@ fn pose_humanoid(part: &mut ModelPart, mob: &NativeMobRender<'_>) {
     }
 }
 
-fn pose_head_only(part: &mut ModelPart, mob: &NativeMobRender<'_>) {
+fn pose_head_only(part: &mut ModelPart, mob: &NativeMobRender<'_>, head_scale: f32) {
     part.reset_all_poses();
     if let Some(head) = part.get_child_mut("head") {
         head.y_rot = mob.head_yaw.to_radians();
         head.x_rot = mob.pitch.to_radians();
+        head.x_scale = head_scale;
+        head.y_scale = head_scale;
+        head.z_scale = head_scale;
     }
+}
+
+fn rainbow_rgb(age: f32, seed_offset: f32) -> u32 {
+    let h = ((age * 0.015 + seed_offset) % 1.0 + 1.0) % 1.0;
+    let i = (h * 6.0).floor() as i32;
+    let f = h * 6.0 - i as f32;
+    let (r, g, b) = match i % 6 {
+        0 => (1.0, f, 0.15),
+        1 => (1.0 - f, 1.0, 0.15),
+        2 => (0.15, 1.0, f),
+        3 => (0.15, 1.0 - f, 1.0),
+        4 => (f, 0.15, 1.0),
+        _ => (1.0, 0.15, 1.0 - f),
+    };
+    (((r * 240.0) as u32) << 16) | (((g * 240.0) as u32) << 8) | ((b * 240.0) as u32)
 }
 
 fn apply_hurt_tint(rgb: u32, hurt_time: i32) -> u32 {
@@ -230,19 +267,25 @@ pub fn render_villager(
         data.age_stage
     };
     let sy = data.genetics.scale_y(stage, &data.traits);
-    let sx = data.genetics.scale_xz(stage);
+    let sx = data.genetics.scale_xz(stage, &data.traits);
+    let head_s = stage.head_scale();
 
     let skin_sprite = data.skin_sprite();
-    let skin_tint = apply_hurt_tint(data.genetics.skin_rgb(), mob.hurt_time);
+    let skin_tint = apply_hurt_tint(data.genetics.skin_rgb(&data.traits), mob.hurt_time);
     let white_tint = apply_hurt_tint(0xFF_FFFF, mob.hurt_time);
-    let hair_tint = apply_hurt_tint(data.genetics.hair_rgb(), mob.hurt_time);
+    let base_hair = if data.traits.contains(&Trait::Rainbow) {
+        rainbow_rgb(mob.age, (mob.id as f32) * 0.13)
+    } else {
+        data.genetics.hair_rgb(&data.traits)
+    };
+    let hair_tint = apply_hurt_tint(base_hair, mob.hurt_time);
 
     let mut skin_part = if slim {
         tpl.slim_skin.clone()
     } else {
         tpl.wide_skin.clone()
     };
-    pose_humanoid(&mut skin_part, mob);
+    pose_humanoid(&mut skin_part, mob, head_s);
 
     draw.push();
     // Caída lateral al morir (LivingEntityRenderer).
@@ -263,15 +306,45 @@ pub fn render_villager(
         return false;
     }
 
-    // 2. Cara y ojos: esclerótica/cejas en blanco + iris teñido con color genético de ojos.
+    // 2. Cara y ojos: esclerótica/cejas en blanco + iris mendeliano (soporta HETEROCHROMIA 2 colores y ALBINISM).
     let blinking = ((mob.age as i32).wrapping_add((mob.id as i32).wrapping_mul(17))).rem_euclid(90) < 3;
     let face_sclera = data.face_sclera_sprite(blinking);
     let mut face_part = tpl.face_head.clone();
-    pose_head_only(&mut face_part, mob);
+    pose_head_only(&mut face_part, mob, head_s);
     let _ = host.draw_model_part(draw, &face_part, &face_sclera, white_tint);
     if let Some(face_iris) = data.face_iris_sprite(blinking) {
-        let eye_tint = apply_hurt_tint(data.genetics.eye_rgb(), mob.hurt_time);
-        let _ = host.draw_model_part(draw, &face_part, &face_iris, eye_tint);
+        let rainbow_eyes = data.traits.contains(&Trait::RainbowEyes);
+        let right_rgb = if rainbow_eyes {
+            rainbow_rgb(mob.age, 0.0)
+        } else {
+            data.genetics.eye_rgb(false, &data.traits)
+        };
+        let left_rgb = if rainbow_eyes {
+            rainbow_rgb(mob.age, 0.5)
+        } else {
+            data.genetics.eye_rgb(true, &data.traits)
+        };
+        if right_rgb != left_rgb {
+            let mut r_part = tpl.face_head_right.clone();
+            pose_head_only(&mut r_part, mob, head_s);
+            let _ = host.draw_model_part(
+                draw,
+                &r_part,
+                &face_iris,
+                apply_hurt_tint(right_rgb, mob.hurt_time),
+            );
+            let mut l_part = tpl.face_head_left.clone();
+            pose_head_only(&mut l_part, mob, head_s);
+            let _ = host.draw_model_part(
+                draw,
+                &l_part,
+                &face_iris,
+                apply_hurt_tint(left_rgb, mob.hurt_time),
+            );
+        } else {
+            let eye_tint = apply_hurt_tint(right_rgb, mob.hurt_time);
+            let _ = host.draw_model_part(draw, &face_part, &face_iris, eye_tint);
+        }
     }
 
     // 3. Ropa según profesión y género.
@@ -281,7 +354,7 @@ pub fn render_villager(
     } else {
         tpl.wide_clothing.clone()
     };
-    pose_humanoid(&mut clothing_part, mob);
+    pose_humanoid(&mut clothing_part, mob, head_s);
     let _ = host.draw_model_part(draw, &clothing_part, &clothing_sprite, white_tint);
 
     // 4. Capas de cabello sobre el modelo humanoide completo (cabeza, hat, nuca y pelo largo en espalda).
@@ -292,7 +365,7 @@ pub fn render_villager(
         } else {
             tpl.wide_hair.clone()
         };
-        pose_humanoid(&mut hair_part, mob);
+        pose_humanoid(&mut hair_part, mob, head_s);
         for sprite in &hair_sprites {
             let _ = host.draw_model_part(draw, &hair_part, sprite, hair_tint);
         }

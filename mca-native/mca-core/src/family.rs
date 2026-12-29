@@ -8,14 +8,17 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{McaCatalog, Rng64};
 use crate::villager::{AgeStage, Gender, Genetics, RelationshipState, Trait, VillagerData};
 
-/// Tiempo de crecimiento de un bebé en inventario antes de poder nacer como niño (ticks: 2400 = 2 min).
-pub const BABY_GROW_UP_TICKS: u64 = 2_400;
+/// Tiempo oficial de crecimiento del ítem bebé antes de nacer (`CommonConfig.babyItemGrowUpTime = 24000`, 20 min).
+/// Nota: `/mca grow` sigue permitiendo acelerarlo al instante para pruebas o comodidad.
+pub const BABY_GROW_UP_TICKS: u64 = 24_000;
+/// Duración oficial de cada etapa de edad (`CommonConfig.villagerMaxAgeTime = 384000 / 4 = 96000` ticks).
+pub const AGE_STAGE_TICKS: u64 = 96_000;
 /// Probabilidad oficial de gemelos (`Config.twinBabyChance = 0.05f`).
 pub const TWIN_BABY_CHANCE: f32 = 0.05;
 /// Corazones iniciales de un hijo hacia sus padres (`Config.childInitialHearts = 100`).
 pub const CHILD_INITIAL_HEARTS: i32 = 100;
-/// Cooldown de procreación entre embarazos (ticks: 1200 = 1 min en modo servidor ágil).
-pub const PROCREATION_COOLDOWN_TICKS: u64 = 1_200;
+/// Cooldown oficial de procreación entre embarazos (`Config.procreationCooldown = 72000`, 1 hora).
+pub const PROCREATION_COOLDOWN_TICKS: u64 = 72_000;
 
 /// Estado de movimiento del aldeano (`MoveState.java`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,12 +282,14 @@ impl BabyRecord {
         ((elapsed.saturating_mul(100)) / self.grow_ticks).min(100) as u8
     }
 
-    /// Genera un bebé heredando genética y rasgos de ambos padres (`BabyItem.createItem`).
+    /// Genera un bebé heredando genética 1:1 (`Genetics.combine` + `EyeGenetics.inherit`)
+    /// y rasgos (`Traits.getInheritedTraits`) de ambos padres (`BabyItem.createItem`).
     pub fn conceive(
         id: u64,
         parent_a_id: String,
         parent_a_name: String,
         parent_a_genetics: Option<&Genetics>,
+        parent_a_traits: &[Trait],
         parent_b_id: String,
         parent_b_name: String,
         parent_b_genetics: &Genetics,
@@ -300,16 +305,9 @@ impl BabyRecord {
         };
         let base_a = parent_a_genetics
             .cloned()
-            .unwrap_or_else(|| Genetics::random(&mut rng));
+            .unwrap_or_else(Genetics::default);
         let genetics = Genetics::inherit(&base_a, parent_b_genetics, &mut rng);
-
-        // Heredar rasgos con 35% de probabilidad cada uno
-        let mut traits = Vec::new();
-        for &tr in parent_b_traits {
-            if rng.chance(0.35) && !traits.contains(&tr) {
-                traits.push(tr);
-            }
-        }
+        let traits = Trait::inherit_from(parent_a_traits, parent_b_traits, &mut rng);
 
         Self {
             id,
@@ -326,7 +324,8 @@ impl BabyRecord {
         }
     }
 
-    /// Convierte el bebé listo en un `VillagerData` infantil (`AgeStage::Child`) con herencia real.
+    /// Convierte el bebé listo en un `VillagerData` en etapa `AgeStage::Toddler` (`BabyItem.java`)
+    /// con genética mendeliana y rasgos heredados de ambos padres.
     pub fn into_child_villager(
         &self,
         parent_player_uuid_hex: &str,
@@ -339,7 +338,7 @@ impl BabyRecord {
         {
             data.name = custom.trim().to_owned();
         }
-        data.age_stage = AgeStage::Child;
+        data.age_stage = AgeStage::Toddler;
         data.genetics = self.genetics.clone();
         data.traits = self.traits.clone();
         data.father_id = Some(self.father_id.clone());
@@ -351,7 +350,7 @@ impl BabyRecord {
     }
 }
 
-/// Estado familiar persistente de cada jugador (`Holder::Player`, `copy_on_death: true`).
+/// Estado familiar y genético persistente de cada jugador (`Holder::Player`, `copy_on_death: true`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerFamilyData {
     #[serde(default)]
@@ -363,9 +362,26 @@ pub struct PlayerFamilyData {
     /// Propuesta pendiente de matrimonio entre jugadores: `(from_uuid_hex, from_name)`.
     #[serde(default)]
     pub pending_proposal_from: Option<(String, String)>,
+    /// Genoma persistente del jugador para que todos sus hijos hereden de la misma genética.
+    #[serde(default)]
+    pub genetics: Option<Genetics>,
+    /// Rasgos heredables del jugador.
+    #[serde(default)]
+    pub traits: Vec<Trait>,
     /// Bebés concebidos que el jugador lleva encima.
     #[serde(default)]
     pub babies: Vec<BabyRecord>,
+}
+
+impl PlayerFamilyData {
+    pub fn ensure_genetics(&mut self, seed: u64) -> &Genetics {
+        if self.genetics.is_none() {
+            let mut rng = Rng64::new(seed);
+            self.genetics = Some(Genetics::random(&mut rng));
+            self.traits = Trait::randomize(&mut rng);
+        }
+        self.genetics.as_ref().expect("genetics initialized")
+    }
 }
 
 #[cfg(test)]
@@ -403,6 +419,7 @@ mod tests {
             "p:aaa".into(),
             "David".into(),
             None,
+            &[],
             "v:bbb".into(),
             mom.name.clone(),
             &mom.genetics,
@@ -415,7 +432,7 @@ mod tests {
         baby.name = Some("Lucas".into());
         let child = baby.into_child_villager("aaa", &cat, 888);
         assert_eq!(child.name, "Lucas");
-        assert_eq!(child.age_stage, AgeStage::Child);
+        assert_eq!(child.age_stage, AgeStage::Toddler);
         assert_eq!(child.hearts_for("aaa"), CHILD_INITIAL_HEARTS);
         assert_eq!(child.father_name.as_deref(), Some("David"));
     }

@@ -1055,6 +1055,9 @@ pub enum StarlingSlotAction {
     CycleMove,
     FamilyTree,
     Procreate,
+    Inventory,
+    CycleChore,
+    ToggleGuard,
 }
 
 pub const STARLING_CHEST_ACTIONS: &[(usize, StarlingSlotAction)] = &[
@@ -1065,11 +1068,14 @@ pub const STARLING_CHEST_ACTIONS: &[(usize, StarlingSlotAction)] = &[
     (14, StarlingSlotAction::MainAnswer("flirt", "Coquetear", "minecraft:poppy")),
     (15, StarlingSlotAction::MainAnswer("hug", "Abrazar", "mca:bouquet")),
     (16, StarlingSlotAction::MainAnswer("kiss", "Besar", "minecraft:rose_bush")),
+    (18, StarlingSlotAction::Inventory),
     (19, StarlingSlotAction::CycleMove),
     (20, StarlingSlotAction::FamilyTree),
     (21, StarlingSlotAction::Gift),
     (22, StarlingSlotAction::Procreate),
     (23, StarlingSlotAction::Trade),
+    (24, StarlingSlotAction::CycleChore),
+    (25, StarlingSlotAction::ToggleGuard),
 ];
 
 #[cfg(test)]

@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{McaCatalog, Rng64};
+use crate::chores::{Chore, StoredStack};
+use crate::eye_genetics::{EyeGenotype, EyeLocalExpression};
 use crate::family::MoveState;
+use crate::palette;
 
 /// Versión actual del esquema persistido en `AttachmentType<VillagerData>`.
 pub const VILLAGER_SCHEMA_VERSION: u16 = 2;
@@ -69,13 +72,45 @@ impl AgeStage {
         }
     }
 
+    /// Escalas exactas de `AgeState.java` en MCA Reborn `8.2.3+26.3`.
     pub fn height_factor(self) -> f32 {
         match self {
+            Self::Baby => 0.40,
+            Self::Toddler => 0.55,
+            Self::Child => 0.65,
+            Self::Teen => 0.85,
+            Self::Adult => 1.00,
+        }
+    }
+
+    pub fn width_factor(self) -> f32 {
+        match self {
             Self::Baby => 0.45,
-            Self::Toddler => 0.58,
-            Self::Child => 0.72,
-            Self::Teen => 0.88,
-            Self::Adult => 1.0,
+            Self::Toddler => 0.60,
+            Self::Child => 0.70,
+            Self::Teen => 0.85,
+            Self::Adult => 1.00,
+        }
+    }
+
+    /// Factor de tamaño de cabeza (`AgeState.getHead()`): bebés y niños tienen cabeza proporcionalmente mayor.
+    pub fn head_scale(self) -> f32 {
+        match self {
+            Self::Baby => 1.50,
+            Self::Toddler => 1.30,
+            Self::Child => 1.20,
+            Self::Teen => 1.00,
+            Self::Adult => 1.00,
+        }
+    }
+
+    pub fn next_stage(self) -> Option<Self> {
+        match self {
+            Self::Baby => Some(Self::Toddler),
+            Self::Toddler => Some(Self::Child),
+            Self::Child => Some(Self::Teen),
+            Self::Teen => Some(Self::Adult),
+            Self::Adult => None,
         }
     }
 }
@@ -295,79 +330,210 @@ impl RelationshipState {
     }
 }
 
+/// Constantes exactas de `Config.java` en MCA Reborn `8.2.3+26.3`.
+pub const TRAIT_CHANCE: f32 = 0.25;
+pub const TRAIT_INHERIT_CHANCE: f32 = 0.5;
+pub const GENETIC_IMMIGRANT_CHANCE: f32 = 0.20;
+
+/// Los 21 rasgos oficiales de `Traits.java` en MCA Reborn `8.2.3+26.3`,
+/// con alias serde para conservar compatibilidad con aldeanos guardados anteriormente.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trait {
-    Small,
-    Tall,
+    #[serde(alias = "lactose_intolerant")]
+    LactoseIntolerance,
+    Bisexual,
+    Albinism,
+    Rainbow,
+    RainbowEyes,
+    Sirben,
+    #[serde(alias = "dwarf", alias = "small")]
+    Dwarfism,
+    Homosexual,
+    Heterochromia,
+    Asexual,
+    ColorBlind,
+    #[serde(alias = "tall")]
+    Athletic,
+    LeftHanded,
     Weak,
     Tough,
-    ColorBlind,
-    Rainbow,
-    Electrified,
-    Heterochromia,
-    LeftHanded,
+    #[serde(alias = "coeliac")]
+    CoeliacDisease,
+    Diabetes,
     Vegetarian,
-    LactoseIntolerant,
-    Coeliac,
-    Dwarf,
+    Infertile,
+    Electrified,
+    NoAging,
 }
 
 impl Trait {
-    pub const COMMON: &'static [Self] = &[
-        Self::Small,
-        Self::Tall,
+    pub const ALL: &'static [Self] = &[
+        Self::LactoseIntolerance,
+        Self::Bisexual,
+        Self::Albinism,
+        Self::Rainbow,
+        Self::RainbowEyes,
+        Self::Sirben,
+        Self::Dwarfism,
+        Self::Homosexual,
+        Self::Heterochromia,
+        Self::Asexual,
+        Self::ColorBlind,
+        Self::Athletic,
+        Self::LeftHanded,
         Self::Weak,
         Self::Tough,
-        Self::LeftHanded,
+        Self::CoeliacDisease,
+        Self::Diabetes,
         Self::Vegetarian,
-        Self::Heterochromia,
-        Self::ColorBlind,
-        Self::Rainbow,
-        Self::Dwarf,
-        Self::LactoseIntolerant,
-        Self::Coeliac,
+        Self::Infertile,
+        Self::Electrified,
+        Self::NoAging,
     ];
+
+    /// Peso exacto de aparición aleatoria (`Traits.register(..., chance, inherit)`).
+    pub fn spawn_chance_weight(self) -> f32 {
+        match self {
+            Self::Rainbow | Self::RainbowEyes => 0.05,
+            Self::Sirben => 0.025,
+            Self::Electrified | Self::NoAging => 0.0,
+            _ => 1.0,
+        }
+    }
+
+    /// Factor exacto de herencia (`Traits.register(..., chance, inherit)`).
+    pub fn inherit_weight(self) -> f32 {
+        match self {
+            Self::LactoseIntolerance
+            | Self::Albinism
+            | Self::Sirben
+            | Self::Dwarfism
+            | Self::Weak
+            | Self::Tough
+            | Self::CoeliacDisease
+            | Self::Diabetes
+            | Self::Vegetarian => 1.0,
+            Self::Heterochromia | Self::ColorBlind | Self::Athletic | Self::LeftHanded => 0.5,
+            Self::Bisexual
+            | Self::Rainbow
+            | Self::RainbowEyes
+            | Self::Homosexual
+            | Self::Asexual
+            | Self::Infertile
+            | Self::Electrified
+            | Self::NoAging => 0.0,
+        }
+    }
+
+    /// Réplica exacta de `Traits.randomize()` en `Traits.java` (L150-159).
+    pub fn randomize(rng: &mut Rng64) -> Vec<Self> {
+        let total: f32 = Self::ALL.iter().map(|t| t.spawn_chance_weight()).sum();
+        let mut out = Vec::new();
+        for &t in Self::ALL {
+            let w = t.spawn_chance_weight();
+            if w <= 0.0 {
+                continue;
+            }
+            let prob = (TRAIT_CHANCE / total) * w;
+            if rng.next_f32() < prob {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    /// Réplica exacta de `Traits.getInheritedTraits()` en `Traits.java` (L103-105).
+    pub fn inherit_from(parent_a: &[Self], parent_b: &[Self], rng: &mut Rng64) -> Vec<Self> {
+        let mut out = Vec::new();
+        for &t in parent_a.iter().chain(parent_b.iter()) {
+            let prob = t.inherit_weight() * TRAIT_INHERIT_CHANCE;
+            if prob > 0.0 && rng.next_f32() < prob && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    /// Factor vertical exacto de `Traits.getVerticalScaleFactor()`.
+    pub fn vertical_scale(traits: &[Self]) -> f32 {
+        if traits.contains(&Self::Dwarfism) {
+            0.65
+        } else {
+            1.0
+        }
+    }
+
+    /// Factor horizontal exacto de `Traits.getHorizontalScaleFactor()`.
+    pub fn horizontal_scale(traits: &[Self]) -> f32 {
+        let mut f = 1.0;
+        if traits.contains(&Self::Dwarfism) {
+            f *= 0.85;
+        }
+        if traits.contains(&Self::Tough) {
+            f *= 1.2;
+        }
+        if traits.contains(&Self::Weak) {
+            f *= 0.85;
+        }
+        f
+    }
 
     /// Clave oficial usada en `data/mca/gifts/*.json` y `lang/es_es.json`.
     pub fn id_str(self) -> &'static str {
         match self {
-            Self::Small => "small",
-            Self::Tall => "tall",
+            Self::LactoseIntolerance => "lactose_intolerance",
+            Self::Bisexual => "bisexual",
+            Self::Albinism => "albinism",
+            Self::Rainbow => "rainbow",
+            Self::RainbowEyes => "rainbow_eyes",
+            Self::Sirben => "sirben",
+            Self::Dwarfism => "dwarfism",
+            Self::Homosexual => "homosexual",
+            Self::Heterochromia => "heterochromia",
+            Self::Asexual => "asexual",
+            Self::ColorBlind => "color_blind",
+            Self::Athletic => "athletic",
+            Self::LeftHanded => "left_handed",
             Self::Weak => "weak",
             Self::Tough => "tough",
-            Self::ColorBlind => "color_blind",
-            Self::Rainbow => "rainbow",
-            Self::Electrified => "electrified",
-            Self::Heterochromia => "heterochromia",
-            Self::LeftHanded => "left_handed",
+            Self::CoeliacDisease => "coeliac_disease",
+            Self::Diabetes => "diabetes",
             Self::Vegetarian => "vegetarian",
-            Self::LactoseIntolerant => "lactose_intolerance",
-            Self::Coeliac => "coeliac_disease",
-            Self::Dwarf => "dwarfism",
+            Self::Infertile => "infertile",
+            Self::Electrified => "electrified",
+            Self::NoAging => "no_aging",
         }
     }
 
     pub fn label_es(self) -> &'static str {
         match self {
-            Self::Small => "Bajo",
-            Self::Tall => "Alto",
+            Self::LactoseIntolerance => "Intolerancia a la lactosa",
+            Self::Bisexual => "Bisexual",
+            Self::Albinism => "Albinismo",
+            Self::Rainbow => "Arcoíris",
+            Self::RainbowEyes => "Ojos arcoíris",
+            Self::Sirben => "Sirben",
+            Self::Dwarfism => "Enanismo",
+            Self::Homosexual => "Homosexual",
+            Self::Heterochromia => "Heterocromía",
+            Self::Asexual => "Asexual",
+            Self::ColorBlind => "Daltónico",
+            Self::Athletic => "Atlético",
+            Self::LeftHanded => "Zurdo",
             Self::Weak => "Débil",
             Self::Tough => "Resistente",
-            Self::ColorBlind => "Daltónico",
-            Self::Rainbow => "Arcoíris",
-            Self::Electrified => "Electrificado",
-            Self::Heterochromia => "Heterocromía",
-            Self::LeftHanded => "Zurdo",
+            Self::CoeliacDisease => "Enfermedad celíaca",
+            Self::Diabetes => "Diabetes",
             Self::Vegetarian => "Vegetariano",
-            Self::LactoseIntolerant => "Intolerancia a la lactosa",
-            Self::Coeliac => "Enfermedad celíaca",
-            Self::Dwarf => "Enanismo",
+            Self::Infertile => "Infértil",
+            Self::Electrified => "Electrificado",
+            Self::NoAging => "Sin envejecimiento",
         }
     }
 }
 
-/// Genes normalizados (0.0..=1.0) heredables entre padres e hijos.
+/// Genes normalizados (0.0..=1.0) y genotipo mendeliano de ojos (`Genetics.java` + `EyeGenetics.java`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Genetics {
     pub size: f32,
@@ -377,6 +543,12 @@ pub struct Genetics {
     pub eumelanin: f32,
     pub pheomelanin: f32,
     pub voice_pitch: f32,
+    /// Genotipo diploide mendeliano de ojos (`EyeGenetics.java`).
+    #[serde(default)]
+    pub eye_genotype: EyeGenotype,
+    /// Expresión local para `Traits.HETEROCHROMIA` (ojo izquierdo ≠ derecho).
+    #[serde(default)]
+    pub eye_local: Option<EyeLocalExpression>,
 }
 
 impl Default for Genetics {
@@ -389,90 +561,127 @@ impl Default for Genetics {
             eumelanin: 0.65,
             pheomelanin: 0.25,
             voice_pitch: 1.0,
+            eye_genotype: EyeGenotype::default(),
+            eye_local: None,
         }
     }
 }
 
+/// Temperatura base aproximada de biomas vanilla para `Genetics.randomize()`.
+pub fn biome_base_temperature(biome: Option<&str>) -> f32 {
+    let b = biome.unwrap_or("minecraft:plains");
+    let short = b.strip_prefix("minecraft:").unwrap_or(b);
+    if short.contains("desert") || short.contains("badlands") || short.contains("savanna") {
+        2.0
+    } else if short.contains("jungle") || short.contains("mangrove") {
+        0.95
+    } else if short.contains("snow") || short.contains("frozen") || short.contains("ice") || short.contains("grove") || short.contains("peaks") {
+        -0.3
+    } else if short.contains("taiga") || short.contains("windswept") {
+        0.25
+    } else {
+        0.8
+    }
+}
+
 impl Genetics {
-    pub fn random(rng: &mut Rng64) -> Self {
-        let bell = |r: &mut Rng64| (r.next_f32() + r.next_f32()) * 0.5;
+    /// Distribución centrada exacta de `Genetics.centeredRandom()` (`Genetics.java` L254-256).
+    fn centered_random(rng: &mut Rng64) -> f32 {
+        ((rng.next_f32() - 0.5) * (rng.next_f32() - 0.5) + 0.5).clamp(0.0, 1.0)
+    }
+
+    /// `Genetics.temperatureBaseRandom(temp)` (`Genetics.java` L258-260).
+    fn temperature_base_random(rng: &mut Rng64, temp: f32) -> f32 {
+        (rng.next_f32() - 0.5) * 0.35 + temp * 0.4 + 0.1
+    }
+
+    /// Generación 1:1 de `Genetics.randomize()` considerando bioma, altura Y e inmigración genética.
+    pub fn random_in_world(rng: &mut Rng64, biome: Option<&str>, y: f64) -> Self {
+        let mut temp = biome_base_temperature(biome);
+        if rng.next_f32() < GENETIC_IMMIGRANT_CHANCE {
+            temp = rng.next_f32() * 2.0 - 0.5;
+        }
+        let height = ((y as f32) - 63.0) / 128.0;
+        let melanin = (Self::temperature_base_random(rng, temp) - height * 0.2).clamp(0.0, 1.0);
+        let hemoglobin =
+            (Self::temperature_base_random(rng, temp) * 0.5 + height * 0.5).clamp(0.0, 1.0);
+
         Self {
-            size: bell(rng),
-            width: bell(rng),
-            melanin: rng.next_f32(),
-            hemoglobin: bell(rng),
+            size: Self::centered_random(rng),
+            width: Self::centered_random(rng),
+            melanin,
+            hemoglobin,
             eumelanin: rng.next_f32(),
             pheomelanin: rng.next_f32(),
             voice_pitch: 0.85 + rng.next_f32() * 0.30,
+            eye_genotype: EyeGenotype::founder(rng),
+            eye_local: Some(EyeGenotype::local_expression(rng)),
         }
     }
 
-    pub fn inherit(a: &Self, b: &Self, rng: &mut Rng64) -> Self {
-        let mix = |x: f32, y: f32, r: &mut Rng64| {
-            let t = r.next_f32();
-            let mutation = (r.next_f32() - 0.5) * 0.12;
-            (x * t + y * (1.0 - t) + mutation).clamp(0.0, 1.0)
+    pub fn random(rng: &mut Rng64) -> Self {
+        Self::random_in_world(rng, None, 64.0)
+    }
+
+    /// Herencia 1:1 de `Genetics.Gene.mutate(mother, father)` (`Genetics.java` L375-383)
+    /// + herencia mendeliana real de ojos (`EyeGenetics.inherit`).
+    pub fn inherit(mother: &Self, father: &Self, rng: &mut Rng64) -> Self {
+        let mutate = |m: f32, f: f32, r: &mut Rng64| {
+            let interpolation = r.next_f32();
+            let mutation = (r.next_f32() - 0.5) * 0.20;
+            (m * interpolation + f * (1.0 - interpolation) + mutation).clamp(0.0, 1.0)
         };
+        let voice_norm_m = ((mother.voice_pitch - 0.85) / 0.30).clamp(0.0, 1.0);
+        let voice_norm_f = ((father.voice_pitch - 0.85) / 0.30).clamp(0.0, 1.0);
         Self {
-            size: mix(a.size, b.size, rng),
-            width: mix(a.width, b.width, rng),
-            melanin: mix(a.melanin, b.melanin, rng),
-            hemoglobin: mix(a.hemoglobin, b.hemoglobin, rng),
-            eumelanin: mix(a.eumelanin, b.eumelanin, rng),
-            pheomelanin: mix(a.pheomelanin, b.pheomelanin, rng),
-            voice_pitch: (0.85
-                + mix((a.voice_pitch - 0.85) / 0.30, (b.voice_pitch - 0.85) / 0.30, rng) * 0.30),
+            size: mutate(mother.size, father.size, rng),
+            width: mutate(mother.width, father.width, rng),
+            melanin: mutate(mother.melanin, father.melanin, rng),
+            hemoglobin: mutate(mother.hemoglobin, father.hemoglobin, rng),
+            eumelanin: mutate(mother.eumelanin, father.eumelanin, rng),
+            pheomelanin: mutate(mother.pheomelanin, father.pheomelanin, rng),
+            voice_pitch: 0.85 + mutate(voice_norm_m, voice_norm_f, rng) * 0.30,
+            eye_genotype: EyeGenotype::inherit(mother.eye_genotype, father.eye_genotype, rng),
+            eye_local: Some(EyeGenotype::local_expression(rng)),
         }
     }
 
+    /// Escala vertical exacta (`Genetics.getVerticalScaleFactor` × `AgeState.height` × `Traits.getVerticalScaleFactor`).
     pub fn scale_y(&self, stage: AgeStage, traits: &[Trait]) -> f32 {
-        let mut s = (0.88 + self.size * 0.24) * stage.height_factor();
-        if traits.contains(&Trait::Tall) {
-            s *= 1.12;
+        let base = 0.75 + self.size * 0.5;
+        (base * stage.height_factor() * Trait::vertical_scale(traits)).clamp(0.35, 1.35)
+    }
+
+    /// Escala horizontal exacta (`Genetics.getHorizontalScaleFactor` × `AgeState.width` × `Traits.getHorizontalScaleFactor`).
+    pub fn scale_xz(&self, stage: AgeStage, traits: &[Trait]) -> f32 {
+        let base = 0.75 + self.width * 0.5;
+        (base * stage.width_factor() * Trait::horizontal_scale(traits)).clamp(0.35, 1.40)
+    }
+
+    /// Color exacto de piel muestreando `villager_skin.png` (`ColorPalette.SKIN`), respetando `ALBINISM`.
+    pub fn skin_rgb(&self, traits: &[Trait]) -> u32 {
+        if traits.contains(&Trait::Albinism) {
+            palette::skin_color(0.0, 0.0, 0.0)
+        } else {
+            palette::skin_color(self.melanin, self.hemoglobin, 0.0)
         }
-        if traits.contains(&Trait::Small) || traits.contains(&Trait::Dwarf) {
-            s *= 0.82;
+    }
+
+    /// Color exacto de cabello muestreando `villager_hair.png` (`ColorPalette.HAIR`), respetando `ALBINISM`.
+    pub fn hair_rgb(&self, traits: &[Trait]) -> u32 {
+        if traits.contains(&Trait::Albinism) {
+            0xF4F2EE
+        } else {
+            palette::hair_color(self.eumelanin, self.pheomelanin, 0.0)
         }
-        s.clamp(0.42, 1.25)
     }
 
-    pub fn scale_xz(&self, stage: AgeStage) -> f32 {
-        ((0.88 + self.width * 0.24) * stage.height_factor()).clamp(0.45, 1.20)
-    }
-
-    pub fn skin_rgb(&self) -> u32 {
-        let m = self.melanin.clamp(0.0, 1.0);
-        let h = self.hemoglobin.clamp(0.0, 1.0);
-        let r = (242.0 - m * 145.0 + h * 10.0).clamp(45.0, 255.0) as u32;
-        let g = (206.0 - m * 138.0 - h * 6.0).clamp(32.0, 235.0) as u32;
-        let b = (176.0 - m * 126.0 - h * 10.0).clamp(24.0, 215.0) as u32;
-        (r << 16) | (g << 8) | b
-    }
-
-    pub fn hair_rgb(&self) -> u32 {
-        let e = self.eumelanin.clamp(0.0, 1.0);
-        let p = self.pheomelanin.clamp(0.0, 1.0);
-        let r = (225.0 * (1.0 - e * 0.82) + p * 45.0).clamp(22.0, 245.0) as u32;
-        let g = (195.0 * (1.0 - e * 0.86) - p * 25.0).clamp(18.0, 225.0) as u32;
-        let b = (155.0 * (1.0 - e * 0.90) - p * 45.0).clamp(14.0, 200.0) as u32;
-        (r << 16) | (g << 8) | b
-    }
-
-    pub fn eye_rgb(&self) -> u32 {
-        const PALETTE: &[u32] = &[
-            0x3B2314, // marrón oscuro
-            0x5C381E, // castaño cálido
-            0x7A4E28, // avellana
-            0x8E6B2E, // miel / ámbar
-            0x2E6B9E, // azul profundo
-            0x4A90C8, // azul claro
-            0x5E7382, // gris azulado
-            0x3D7A4A, // verde bosque
-        ];
-        let mix = (self.eumelanin * 0.45 + self.pheomelanin * 0.35 + self.melanin * 0.20)
-            .clamp(0.0, 0.9999);
-        let idx = ((mix * (PALETTE.len() as f32)) as usize).min(PALETTE.len() - 1);
-        PALETTE[idx]
+    /// Color exacto del iris izquierdo o derecho (`Genetics.getNaturalEyeColor` + `EyeGenetics.resolveNatural`).
+    pub fn eye_rgb(&self, left: bool, traits: &[Trait]) -> u32 {
+        let albinism = traits.contains(&Trait::Albinism);
+        let heterochromia = traits.contains(&Trait::Heterochromia);
+        let local = if heterochromia { self.eye_local } else { None };
+        self.eye_genotype.resolve_natural(local, left, albinism)
     }
 }
 
@@ -563,12 +772,24 @@ pub struct VillagerData {
     pub father_name: Option<String>,
     #[serde(default)]
     pub mother_name: Option<String>,
-    /// Ticks acumulados para crecimiento `Child -> Teen -> Adult`.
+    /// Ticks acumulados para crecimiento (`AgeState.java`: 4 etapas × 96.000 ticks).
     #[serde(default)]
     pub age_ticks: u64,
-    /// Último tick en el que procreó (para respetar cooldown oficial).
+    /// Último tick en el que procreó (para respetar `procreationCooldown = 72_000`).
     #[serde(default)]
     pub last_procreate_tick: u64,
+    /// Tarea autónoma asignada (`Chore.java`).
+    #[serde(default)]
+    pub chore: Chore,
+    /// UUID hex del jugador que asignó la tarea actual.
+    #[serde(default)]
+    pub chore_owner: Option<String>,
+    /// Modo guardia activo (patrulla y defiende de mobs hostiles a 32 bloques).
+    #[serde(default)]
+    pub is_guard: bool,
+    /// Inventario persistente de 27 slots (herramientas, armas y botín recolectado).
+    #[serde(default)]
+    pub inventory: Vec<Option<StoredStack>>,
 }
 
 fn default_schema() -> u16 {
@@ -606,31 +827,31 @@ impl Default for VillagerData {
             mother_name: None,
             age_ticks: 0,
             last_procreate_tick: 0,
+            chore: Chore::None,
+            chore_owner: None,
+            is_guard: false,
+            inventory: Vec::new(),
         }
     }
 }
 
 impl VillagerData {
-    /// Genera un perfil completo de aldeano MCA de forma determinista a partir de `seed`.
-    pub fn generate(seed: u64, gender: Gender, profession: &str, catalog: &McaCatalog) -> Self {
+    /// Genera un perfil completo de aldeano MCA con bioma y altura Y (`Genetics.randomize()` + `Traits.randomize()`).
+    pub fn generate_in_world(
+        seed: u64,
+        gender: Gender,
+        profession: &str,
+        catalog: &McaCatalog,
+        biome: Option<&str>,
+        y: f64,
+    ) -> Self {
         let mut rng = Rng64::new(seed);
         let name = catalog.pick_name(gender, &mut rng);
         let personality = Personality::ALL[rng.range_usize(Personality::ALL.len())];
         let mood_points = (rng.range_usize(9) as i32) - 2; // -2..=6
         let mood = Mood::from_points(mood_points);
-        let genetics = Genetics::random(&mut rng);
-
-        let mut traits = Vec::new();
-        if rng.chance(0.28) {
-            let t1 = Trait::COMMON[rng.range_usize(Trait::COMMON.len())];
-            traits.push(t1);
-            if rng.chance(0.18) {
-                let t2 = Trait::COMMON[rng.range_usize(Trait::COMMON.len())];
-                if !traits.contains(&t2) {
-                    traits.push(t2);
-                }
-            }
-        }
+        let genetics = Genetics::random_in_world(&mut rng, biome, y);
+        let traits = Trait::randomize(&mut rng);
 
         let pick_opt = |pool: &[String], prob: f32, r: &mut Rng64| -> Option<String> {
             if pool.is_empty() || !r.chance(prob) {
@@ -679,7 +900,16 @@ impl VillagerData {
             mother_name: None,
             age_ticks: 0,
             last_procreate_tick: 0,
+            chore: Chore::None,
+            chore_owner: None,
+            is_guard: false,
+            inventory: Vec::new(),
         }
+    }
+
+    /// Genera un perfil completo de aldeano MCA con valores por defecto (pradera, Y=64).
+    pub fn generate(seed: u64, gender: Gender, profession: &str, catalog: &McaCatalog) -> Self {
+        Self::generate_in_world(seed, gender, profession, catalog, None, 64.0)
     }
 
     /// Indica si este aldeano puede comerciar (`VillagerEntityMCA.canTradeWithProfession`).
@@ -890,11 +1120,12 @@ impl VillagerData {
                 hearts
             ),
             format!(
-                "  Rasgos: {} | Talla: {:.0}% | Piel: #{:06X} | Pelo: #{:06X}",
+                "  Rasgos: {} | Talla: {:.0}% | Piel: #{:06X} | Pelo: #{:06X} | Ojos: #{:06X}",
                 traits_str,
                 self.genetics.scale_y(self.age_stage, &self.traits) * 100.0,
-                self.genetics.skin_rgb(),
-                self.genetics.hair_rgb()
+                self.genetics.skin_rgb(&self.traits),
+                self.genetics.hair_rgb(&self.traits),
+                self.genetics.eye_rgb(false, &self.traits)
             ),
         ]
     }

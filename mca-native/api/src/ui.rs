@@ -10,6 +10,7 @@
 
 use horizon_client::mod_api::{Host, HudBatch, NativeScreenView, Text};
 use mca_core::ClientToServer;
+use mca_core::chores::Chore;
 use mca_core::family::{FamilyTreeSummary, MoveState};
 use mca_core::interaction::{Analysis, DialoguePromptData};
 use mca_core::villager::{AgeStage, RelationshipState, VillagerData};
@@ -31,6 +32,8 @@ pub enum KeyResult {
 pub enum ScreenPage {
     Main,
     Interact,
+    Chores,
+    Editor,
     Dialogue,
     FamilyTree,
 }
@@ -47,6 +50,8 @@ pub struct InteractUiState {
     pub mother_name: Option<String>,
     pub can_trade: bool,
     pub move_state: MoveState,
+    pub chore: Chore,
+    pub is_guard: bool,
     pub held_item: Option<String>,
     pub page: ScreenPage,
     pub in_gift_mode: bool,
@@ -124,6 +129,20 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                 active: true,
             });
             row += 1.0;
+            out.push(McaButtonRect {
+                id: "chores",
+                label: "Tareas",
+                rect: [right_x, top_y + row * 22.0, bw, 20.0],
+                active: true,
+            });
+            row += 1.0;
+            out.push(McaButtonRect {
+                id: "inventory",
+                label: "Inventario",
+                rect: [right_x, top_y + row * 22.0, bw, 20.0],
+                active: true,
+            });
+            row += 1.0;
             if state.can_trade {
                 out.push(McaButtonRect {
                     id: "trade",
@@ -194,6 +213,20 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                 });
             }
             row += 1.0;
+            out.push(McaButtonRect {
+                id: "guard",
+                label: if state.is_guard { "Guardia: SI" } else { "Guardia: NO" },
+                rect: [right_x, top_y + row * 22.0, bw, 20.0],
+                active: !state.in_gift_mode,
+            });
+            row += 1.0;
+            out.push(McaButtonRect {
+                id: "editor",
+                label: "Peinar / Ropa",
+                rect: [right_x, top_y + row * 22.0, bw, 20.0],
+                active: !state.in_gift_mode,
+            });
+            row += 1.0;
             if state.relationship == RelationshipState::MarriedToPlayer {
                 out.push(McaButtonRect {
                     id: "procreate",
@@ -203,19 +236,69 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                 });
                 row += 1.0;
             }
-            if state.can_trade {
-                out.push(McaButtonRect {
-                    id: "trade",
-                    label: "Comerciar",
-                    rect: [right_x, top_y + row * 22.0, bw, 20.0],
-                    active: !state.in_gift_mode,
-                });
-                row += 1.0;
-            }
             out.push(McaButtonRect {
                 id: "close",
                 label: "Cerrar",
                 rect: [right_x, top_y + row * 22.0 + 6.0, bw, 20.0],
+                active: true,
+            });
+        }
+        ScreenPage::Chores => {
+            out.push(McaButtonRect {
+                id: "back",
+                label: "<",
+                rect: [right_x - 23.0, top_y, 20.0, 20.0],
+                active: true,
+            });
+            let chore_btns = [
+                ("chore.harvest", "Cosechar"),
+                ("chore.chop", "Talar madera"),
+                ("chore.hunt", "Cazar"),
+                ("chore.fish", "Pescar"),
+                ("chore.prospect", "Prospectar"),
+                ("chore.none", "Detener tarea"),
+                ("inventory", "Inventario"),
+            ];
+            for (idx, &(id, label)) in chore_btns.iter().enumerate() {
+                out.push(McaButtonRect {
+                    id,
+                    label,
+                    rect: [right_x, top_y + (idx as f32) * 22.0, bw, 20.0],
+                    active: true,
+                });
+            }
+            out.push(McaButtonRect {
+                id: "close",
+                label: "Cerrar",
+                rect: [right_x, top_y + (chore_btns.len() as f32) * 22.0 + 6.0, bw, 20.0],
+                active: true,
+            });
+        }
+        ScreenPage::Editor => {
+            out.push(McaButtonRect {
+                id: "back",
+                label: "<",
+                rect: [right_x - 23.0, top_y, 20.0, 20.0],
+                active: true,
+            });
+            let edit_btns = [
+                ("edit.hair_next", "Cambiar pelo"),
+                ("edit.hair_color", "Tinte de pelo"),
+                ("edit.clothing_next", "Cambiar ropa"),
+                ("edit.eye_next", "Estilo de ojos"),
+            ];
+            for (idx, &(id, label)) in edit_btns.iter().enumerate() {
+                out.push(McaButtonRect {
+                    id,
+                    label,
+                    rect: [right_x, top_y + (idx as f32) * 22.0, bw, 20.0],
+                    active: true,
+                });
+            }
+            out.push(McaButtonRect {
+                id: "close",
+                label: "Cerrar",
+                rect: [right_x, top_y + (edit_btns.len() as f32) * 22.0 + 6.0, bw, 20.0],
                 active: true,
             });
         }
@@ -392,14 +475,24 @@ pub fn render_interact_screen(
         if state.in_gift_mode { 0xFFFF55 } else { 0xFFFFFF },
     );
 
-    let role_line = if state.move_state != MoveState::Move {
+    let mut status_parts = Vec::new();
+    if state.is_guard {
+        status_parts.push("Guardia".to_owned());
+    }
+    if state.chore != Chore::None {
+        status_parts.push(state.chore.label_es().to_owned());
+    }
+    if state.move_state != MoveState::Move {
+        status_parts.push(state.move_state.label_es().to_owned());
+    }
+    let role_line = if status_parts.is_empty() {
+        age_or_profession_label(&state.villager)
+    } else {
         format!(
             "{} ({})",
             age_or_profession_label(&state.villager),
-            state.move_state.label_es()
+            status_parts.join(", ")
         )
-    } else {
-        age_or_profession_label(&state.villager)
     };
     draw_info_pill(host, batch, &role_line, rx + 10.0, ry + 29.0, 0xE0E0E0);
 
@@ -625,14 +718,19 @@ pub fn render_interact_screen(
         host.gui_tooltip(batch, &[Text::literal(label)], mouse);
     } else if point_in_rect(mouse, genes_rect) {
         let g = &state.villager.genetics;
+        let eg = g.eye_genotype;
         let lines = vec![
-            Text::literal("Genes"),
+            Text::literal("Genes (1:1 MCA Reborn)"),
             Text::literal(format!("Tamano: {:.0}%", g.size * 100.0)),
             Text::literal(format!("Complexion: {:.0}%", g.width * 100.0)),
             Text::literal(format!("Melanina (piel): {:.0}%", g.melanin * 100.0)),
             Text::literal(format!("Hemoglobina: {:.0}%", g.hemoglobin * 100.0)),
             Text::literal(format!("Eumelanina (pelo): {:.0}%", g.eumelanin * 100.0)),
             Text::literal(format!("Feomelanina: {:.0}%", g.pheomelanin * 100.0)),
+            Text::literal(format!(
+                "Alelos ojos: P({},{}) M({},{})",
+                eg.pigmentation.first, eg.pigmentation.second, eg.modifier.first, eg.modifier.second
+            )),
         ];
         host.gui_tooltip(batch, &lines, mouse);
     } else if let Some(a_rect) = analysis_rect
@@ -687,6 +785,18 @@ pub fn handle_click(
                     state.page = ScreenPage::Interact;
                     return None;
                 }
+                "chores" => {
+                    state.in_gift_mode = false;
+                    state.dialogue = None;
+                    state.page = ScreenPage::Chores;
+                    return None;
+                }
+                "editor" => {
+                    state.in_gift_mode = false;
+                    state.dialogue = None;
+                    state.page = ScreenPage::Editor;
+                    return None;
+                }
                 "familyTree" => {
                     state.in_gift_mode = false;
                     state.dialogue = None;
@@ -710,7 +820,23 @@ pub fn handle_click(
                     state.in_gift_mode = true;
                     return None;
                 }
-                "follow" | "stay" | "move" | "procreate" | "trade" => {
+                "follow"
+                | "stay"
+                | "move"
+                | "procreate"
+                | "trade"
+                | "inventory"
+                | "guard"
+                | "chore.harvest"
+                | "chore.chop"
+                | "chore.hunt"
+                | "chore.fish"
+                | "chore.prospect"
+                | "chore.none"
+                | "edit.hair_next"
+                | "edit.hair_color"
+                | "edit.clothing_next"
+                | "edit.eye_next" => {
                     return Some(PendingClientAction::Send(ClientToServer::VillagerCommand {
                         entity_id: state.entity_id,
                         command: btn.id.to_owned(),

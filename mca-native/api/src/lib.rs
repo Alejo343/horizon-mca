@@ -22,24 +22,31 @@ use std::time::{Duration, Instant};
 
 use horizon_client::mod_api::{
     AddServerReloadListenersEvent, AttachmentCodec, AttachmentError, AttachmentType, Compound,
-    EntityJoinLevelEvent, Flow, FrameEvent, Holder, Hooks, Host, InteractEntityEvent, ItemStack,
-    MenuClickedEvent, MenuClosedEvent, MobSubmitEvent, NativeCommand, NativeReloadListener,
-    NetFromClientEvent, NetFromServerEvent, ParticleOptions, ParticleType, PerformCommandEvent,
-    PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerStartTrackingEvent, PlayerStopTrackingEvent,
-    RegisterCommandsEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
-    ScreenRenderPostEvent, ServerReloadListenerApplyEvent, StackData, Tag, Text, TickEvent,
-    UseItemEvent,
+    EntityJoinLevelEvent, EntityLeaveLevelEvent, Flow, FrameEvent, Holder, Hooks, Host,
+    InteractEntityEvent, ItemStack, MenuClickedEvent, MenuClosedEvent, MobSubmitEvent,
+    NativeBlockEdit, NativeBlockRun, NativeCommand, NativeReloadListener, NetFromClientEvent,
+    NetFromServerEvent, ParticleOptions, ParticleType, PerformCommandEvent, PlayerLoggedInEvent,
+    PlayerLoggedOutEvent, PlayerStartTrackingEvent, PlayerStopTrackingEvent, RegisterCommandsEvent,
+    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent,
+    ServerReloadListenerApplyEvent, StackData, Tag, Text, TickEvent, UseItemEvent,
 };
 use mca_core::catalog::{McaCatalog, Rng64};
+use mca_core::chores::{
+    Chore, StoredStack, VILLAGER_INVENTORY_SIZE, harvestable_crop, hunting_drops, inv_add_item,
+    inv_best_weapon, inv_find_chore_tool, is_guard_enemy, is_huntable_animal, is_log_block,
+    prospect_ore_label, roll_fishing_catch,
+};
 use mca_core::family::{
-    BabyRecord, FamilyTree, MoveState, PROCREATION_COOLDOWN_TICKS, PlayerFamilyData,
-    TWIN_BABY_CHANCE,
+    AGE_STAGE_TICKS, BabyRecord, FamilyTree, MoveState, PROCREATION_COOLDOWN_TICKS,
+    PlayerFamilyData, TWIN_BABY_CHANCE,
 };
 use mca_core::interaction::{
     DialoguePromptData, EvalContext, STARLING_CHEST_ACTIONS, StarlingSlotAction, give_gift,
     select_dialogue_answer, start_dialogue,
 };
-use mca_core::villager::{AgeStage, Gender, RelationshipState, VillagerData, normalize_profession};
+use mca_core::villager::{
+    AgeStage, Gender, RelationshipState, Trait, VillagerData, normalize_profession,
+};
 use mca_core::{
     CHANNEL_C2S, CHANNEL_S2C, ClientToServer, MOD_VERSION, McaCommand, PROTOCOL_VERSION,
     ServerToClient, decode_message, encode_message, parse_command, uuid_hex,
@@ -132,6 +139,7 @@ struct ActiveInteraction {
     entity_id: u32,
     player_name: String,
     is_creative: bool,
+    emeralds_count: u32,
     held_item: Option<(String, u32)>,
     chest_window: Option<i32>,
     /// Sub-pregunta activa en el menú cofre de Starling (Android), si corresponde.
@@ -143,8 +151,23 @@ struct PendingChestOpen {
     player_uuid: u128,
     player_name: String,
     is_creative: bool,
+    emeralds_count: u32,
     entity_id: u32,
     held_item: Option<(String, u32)>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingInventoryOpen {
+    player_uuid: u128,
+    player_name: String,
+    entity_id: u32,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveInventoryMenu {
+    entity_id: u32,
+    player_name: String,
+    window: i32,
 }
 
 #[derive(Default)]
@@ -159,12 +182,22 @@ struct McaMod {
     active_interactions: RwLock<HashMap<u128, ActiveInteraction>>,
     /// Cola diferida 1 tick para abrir menús cofre (Horizon no permite `open_menu` dentro de `interact_entity`).
     pending_chest_opens: Mutex<Vec<PendingChestOpen>>,
+    /// Cola diferida 1 tick para abrir el inventario persistente de 27 slots de un aldeano.
+    pending_inv_opens: Mutex<Vec<PendingInventoryOpen>>,
+    /// Sesiones activas de menú de inventario de aldeano (`player_uuid -> ActiveInventoryMenu`).
+    active_inv_menus: RwLock<HashMap<u128, ActiveInventoryMenu>>,
     /// Ventana temporal para abrir el comercio vanilla al pulsar `Comerciar`.
     trade_armed: RwLock<HashMap<u128, (u32, Instant)>>,
     /// Aldeanos activos con `MoveState::Follow` (`entity_id -> target_player_uuid_hex`).
     following_villagers: RwLock<HashMap<u32, String>>,
-    /// Aldeanos jóvenes (`Child`/`Teen`) rastreados para crecimiento progresivo en `tick()`.
+    /// Aldeanos jóvenes (`Baby`/`Toddler`/`Child`/`Teen`) rastreados para crecimiento progresivo en `tick()`.
     growing_villagers: RwLock<HashSet<u32>>,
+    /// Aldeanos ejecutando una tarea autónoma (`Chore != None`).
+    chore_villagers: RwLock<HashSet<u32>>,
+    /// Aldeanos en modo guardia (`is_guard == true`).
+    guard_villagers: RwLock<HashSet<u32>>,
+    /// Mobs vivos rastreados (`entity_id -> kind`) para caza (`Hunt`) y combate de guardias (`Guard`).
+    tracked_mobs: RwLock<HashMap<u32, String>>,
     /// Caché cliente de aldeanos visibles para render humanoide 64x64.
     client_villagers: RwLock<HashMap<u32, VillagerData>>,
     /// Estado cliente de `InteractScreen` abierto.
@@ -333,12 +366,115 @@ fn build_starling_chest_items(
                     )
                 }
             }
+            StarlingSlotAction::Inventory => {
+                ("minecraft:chest", "Abrir inventario del aldeano".to_owned())
+            }
+            StarlingSlotAction::CycleChore => (
+                "minecraft:iron_hoe",
+                format!("Tarea: {} (toca para cambiar)", villager.chore.label_es()),
+            ),
+            StarlingSlotAction::ToggleGuard => (
+                "minecraft:iron_sword",
+                if villager.is_guard {
+                    "Guardia: ACTIVO (toca para desactivar)".to_owned()
+                } else {
+                    "Guardia: INACTIVO (toca para activar)".to_owned()
+                },
+            ),
         };
         slots[slot_idx] = Some(named_stack(icon, &label));
     }
 
     slots[CHEST_CLOSE_SLOT] = Some(named_stack("minecraft:barrier", "Cerrar conversacion"));
     slots
+}
+
+/// Convierte el inventario persistente de 27 slots de un aldeano a `Vec<Option<ItemStack>>`.
+fn build_villager_inventory_items(villager: &VillagerData) -> Vec<Option<ItemStack>> {
+    let mut slots: Vec<Option<ItemStack>> = vec![None; VILLAGER_INVENTORY_SIZE];
+    for (i, st_opt) in villager
+        .inventory
+        .iter()
+        .take(VILLAGER_INVENTORY_SIZE)
+        .enumerate()
+    {
+        if let Some(st) = st_opt
+            && st.count > 0
+        {
+            let mut stack = ItemStack::new(&st.item, st.count);
+            stack.damage = st.damage;
+            slots[i] = Some(stack);
+        }
+    }
+    slots
+}
+
+fn weapon_damage(item_id: Option<&str>) -> f32 {
+    match item_id {
+        Some(id) if id.contains("netherite") => 9.0,
+        Some(id) if id.contains("diamond") => 8.0,
+        Some(id) if id.contains("iron") => 7.0,
+        Some(id) if id.contains("stone") => 6.0,
+        Some(id) if id.contains("golden") || id.contains("wooden") => 5.0,
+        _ => 4.0,
+    }
+}
+
+fn read_entity_health(host: &mut dyn Host, entity_id: u32) -> f32 {
+    let Some(ent_ref) = host.entity(entity_id) else {
+        return 0.0;
+    };
+    let Some(nbt) = host.entity_nbt(ent_ref) else {
+        return 20.0;
+    };
+    match nbt.get(&"Health".into()) {
+        Some(Tag::Float(hp)) => *hp,
+        Some(Tag::Double(hp)) => *hp as f32,
+        Some(Tag::Int(hp)) => *hp as f32,
+        _ => 20.0,
+    }
+}
+
+fn set_single_block(host: &mut dyn Host, dim: &str, pos: [i32; 3], block_state: &str) -> bool {
+    let edit = NativeBlockEdit {
+        palette: vec![block_state.to_owned()],
+        filters: Vec::new(),
+        runs: vec![NativeBlockRun {
+            x: pos[0],
+            y: pos[1],
+            z: pos[2],
+            height: 1,
+            surface: None,
+            block: 0,
+            only: None,
+        }],
+    };
+    host.edit_blocks(dim, &edit).is_ok()
+}
+
+fn step_villager_towards(host: &mut dyn Host, entity_id: u32, target: [f64; 3], stop_dist: f64) -> f64 {
+    let Some(ent_ref) = host.entity(entity_id) else {
+        return f64::MAX;
+    };
+    let Some(vpos) = host.entity_position(ent_ref) else {
+        return f64::MAX;
+    };
+    let dx = target[0] - vpos[0];
+    let dy = target[1] - vpos[1];
+    let dz = target[2] - vpos[2];
+    let horiz_sq = dx * dx + dz * dz;
+    if horiz_sq > 0.04 {
+        let yaw = (-dx).atan2(dz).to_degrees() as f32;
+        let _ = host.entity_set_rotation(ent_ref, yaw, 0.0);
+        let _ = host.entity_set_head_yaw(ent_ref, yaw);
+    }
+    let dist = (horiz_sq + dy * dy).sqrt();
+    if dist > stop_dist {
+        let hdist = horiz_sq.sqrt().max(0.1);
+        let boost_y = if dy > 0.45 { 0.34 } else { 0.02 };
+        let _ = host.entity_push(ent_ref, [(dx / hdist) * 0.28, boost_y, (dz / hdist) * 0.28]);
+    }
+    dist
 }
 
 /// Construye el menú cofre de sub-opciones para un `DialoguePromptData` en Starling (Android).
@@ -424,10 +560,25 @@ impl McaMod {
             if matches!(
                 data.age_stage,
                 AgeStage::Baby | AgeStage::Toddler | AgeStage::Child | AgeStage::Teen
-            ) {
+            ) && !data.traits.contains(&Trait::NoAging)
+            {
                 grow.insert(entity_id);
             } else {
                 grow.remove(&entity_id);
+            }
+        }
+        if let Ok(mut chores) = self.chore_villagers.write() {
+            if data.chore != Chore::None {
+                chores.insert(entity_id);
+            } else {
+                chores.remove(&entity_id);
+            }
+        }
+        if let Ok(mut guards) = self.guard_villagers.write() {
+            if data.is_guard {
+                guards.insert(entity_id);
+            } else {
+                guards.remove(&entity_id);
             }
         }
     }
@@ -460,9 +611,14 @@ impl McaMod {
         let seed = self.next_seed(pos_mix ^ (entity_id as u64));
         let gender = infer_gender(kind, seed);
         let prof_str = vanilla_prof.as_deref().unwrap_or("minecraft:none");
+        let pos_y = host
+            .entity(entity_id)
+            .and_then(|r| host.entity_position(r))
+            .map(|p| p[1])
+            .unwrap_or(64.0);
         let data = {
             let cat = self.catalog.read().ok()?;
-            VillagerData::generate(seed, gender, prof_str, &cat)
+            VillagerData::generate_in_world(seed, gender, prof_str, &cat, None, pos_y)
         };
 
         if VILLAGER_DATA.set(host, holder, data.clone()).is_ok() {
@@ -479,7 +635,7 @@ impl McaMod {
         host: &dyn Host,
         player_uuid: u128,
         entity_id: u32,
-    ) -> Option<(String, [f64; 3], bool, Option<String>, bool)> {
+    ) -> Option<(String, [f64; 3], bool, Option<String>, u32)> {
         let players = host.server_players();
         let session = self
             .active_interactions
@@ -511,11 +667,9 @@ impl McaMod {
             .as_ref()
             .filter(|s| s.entity_id == entity_id)
             .and_then(|s| s.held_item.as_ref().map(|(id, _)| id.clone()));
-        let is_chest = session
-            .as_ref()
-            .is_some_and(|s| s.chest_window.is_some());
+        let emeralds_count = session.as_ref().map(|s| s.emeralds_count).unwrap_or(0);
 
-        Some((player_name, villager_pos, is_creative, held_item_id, is_chest))
+        Some((player_name, villager_pos, is_creative, held_item_id, emeralds_count))
     }
 
     fn emit_reaction_fx(
@@ -634,7 +788,7 @@ impl McaMod {
         question_and_answer: Option<(&str, &str)>,
         via_chest_menu: bool,
     ) {
-        let Some((player_name, villager_pos, _is_creative, held_item_id, _)) =
+        let Some((player_name, villager_pos, _is_creative, held_item_id, emeralds_count)) =
             self.resolve_session_player(host, player_uuid, entity_id)
         else {
             host.tell(
@@ -654,12 +808,13 @@ impl McaMod {
 
         let viewer = uuid_hex(player_uuid);
         let seed = self.next_seed(player_uuid as u64 ^ (entity_id as u64));
+        let day_time = host.day_time();
         let ctx = EvalContext {
             player_uuid_hex: &viewer,
             player_name: &player_name,
             held_item: held_item_id.as_deref(),
-            emeralds_count: 0,
-            day_time: 6000,
+            emeralds_count,
+            day_time,
         };
 
         let out = {
@@ -758,6 +913,8 @@ impl McaMod {
                 entity_id,
                 can_trade: data.can_trade(),
                 move_state: data.move_state,
+                chore: data.chore,
+                is_guard: data.is_guard,
                 spouse_name: data.spouse_name.clone(),
                 villager: data,
                 player_hearts: hearts,
@@ -813,6 +970,8 @@ impl McaMod {
             entity_id,
             can_trade: data.can_trade(),
             move_state: data.move_state,
+            chore: data.chore,
+            is_guard: data.is_guard,
             spouse_name: data.spouse_name.clone(),
             villager: data.clone(),
             player_hearts: hearts,
@@ -837,7 +996,7 @@ impl McaMod {
         command: &str,
         via_chest_menu: bool,
     ) {
-        let Some((player_name, villager_pos, is_creative, held_item_id, _)) =
+        let Some((player_name, villager_pos, is_creative, held_item_id, emeralds_count)) =
             self.resolve_session_player(host, player_uuid, entity_id)
         else {
             return;
@@ -931,6 +1090,23 @@ impl McaMod {
                     );
                     return;
                 }
+                if data.traits.contains(&Trait::Infertile) {
+                    self.send_feedback(
+                        host,
+                        player_uuid,
+                        entity_id,
+                        &data,
+                        &viewer,
+                        held_item_id,
+                        Some("Lo siento... no podemos tener hijos biológicos (rasgo Infértil).".to_owned()),
+                        0,
+                        false,
+                        None,
+                        false,
+                        via_chest_menu,
+                    );
+                    return;
+                }
                 if data.last_procreate_tick > 0
                     && now.saturating_sub(data.last_procreate_tick) < PROCREATION_COOLDOWN_TICKS
                 {
@@ -964,6 +1140,8 @@ impl McaMod {
                 let v_node = FamilyTree::villager_node_id(&v_uuid);
 
                 let mut pf = load_player_family(host, player_uuid);
+                let p_gen = pf.ensure_genetics(player_uuid as u64).clone();
+                let p_traits = pf.traits.clone();
                 let mut given_labels = Vec::new();
 
                 for i in 0..count {
@@ -972,7 +1150,8 @@ impl McaMod {
                         baby_id,
                         p_node.clone(),
                         player_name.clone(),
-                        None,
+                        Some(&p_gen),
+                        &p_traits,
                         v_node.clone(),
                         data.name.clone(),
                         &data.genetics,
@@ -1123,12 +1302,13 @@ impl McaMod {
             }
             "gift" => {
                 let seed = self.next_seed(player_uuid as u64 ^ (entity_id as u64));
+                let day_time = host.day_time();
                 let ctx = EvalContext {
                     player_uuid_hex: &viewer,
                     player_name: &player_name,
                     held_item: held_item_id.as_deref(),
-                    emeralds_count: 0,
-                    day_time: 6000,
+                    emeralds_count,
+                    day_time,
                 };
                 let outcome = {
                     let Ok(cat) = self.catalog.read() else {
@@ -1228,6 +1408,171 @@ impl McaMod {
                     via_chest_menu,
                 );
             }
+            "inventory" => {
+                if let Ok(mut q) = self.pending_inv_opens.lock() {
+                    q.push(PendingInventoryOpen {
+                        player_uuid,
+                        player_name: player_name.clone(),
+                        entity_id,
+                    });
+                }
+                self.send_feedback(
+                    host,
+                    player_uuid,
+                    entity_id,
+                    &data,
+                    &viewer,
+                    held_item_id,
+                    None,
+                    0,
+                    true,
+                    None,
+                    true,
+                    via_chest_menu,
+                );
+            }
+            "guard" => {
+                data.is_guard = !data.is_guard;
+                if data.is_guard {
+                    data.chore = Chore::None;
+                    data.chore_owner = None;
+                }
+                let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                self.sync_tracking_sets(entity_id, &data);
+                let speech = if data.is_guard {
+                    "¡A tus órdenes! Vigilaré la aldea y atacaré a los monstruos cercanos.".to_owned()
+                } else {
+                    "Dejaré de hacer guardia por ahora.".to_owned()
+                };
+                self.send_feedback(
+                    host,
+                    player_uuid,
+                    entity_id,
+                    &data,
+                    &viewer,
+                    held_item_id,
+                    Some(speech),
+                    0,
+                    true,
+                    None,
+                    false,
+                    via_chest_menu,
+                );
+            }
+            cmd if cmd.starts_with("chore.") => {
+                let chore = Chore::by_command(cmd.strip_prefix("chore.").unwrap_or("none"))
+                    .unwrap_or(Chore::None);
+                if chore != Chore::None && inv_find_chore_tool(&data.inventory, chore).is_none() {
+                    let speech = format!(
+                        "{} (Abre mi Inventario y haz clic en la herramienta para entregármela).",
+                        chore.missing_tool_es()
+                    );
+                    self.send_feedback(
+                        host,
+                        player_uuid,
+                        entity_id,
+                        &data,
+                        &viewer,
+                        held_item_id,
+                        Some(speech),
+                        0,
+                        false,
+                        None,
+                        false,
+                        via_chest_menu,
+                    );
+                    return;
+                }
+                data.chore = chore;
+                data.chore_owner = if chore == Chore::None {
+                    None
+                } else {
+                    Some(viewer.clone())
+                };
+                if chore != Chore::None {
+                    data.move_state = MoveState::Move;
+                    data.follow_player = None;
+                }
+                let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                self.sync_tracking_sets(entity_id, &data);
+                let speech = if chore == Chore::None {
+                    "He dejado mi tarea actual.".to_owned()
+                } else {
+                    format!(
+                        "¡En marcha! Empezaré a {} y guardaré todo en mi inventario.",
+                        chore.label_es().to_lowercase()
+                    )
+                };
+                self.send_feedback(
+                    host,
+                    player_uuid,
+                    entity_id,
+                    &data,
+                    &viewer,
+                    held_item_id,
+                    Some(speech),
+                    0,
+                    true,
+                    None,
+                    false,
+                    via_chest_menu,
+                );
+            }
+            "edit.hair_next" | "edit.hair_color" | "edit.clothing_next" | "edit.eye_next" => {
+                let seed = self.next_seed(player_uuid as u64 ^ (entity_id as u64));
+                let mut rng = Rng64::new(seed);
+                let speech = match command {
+                    "edit.hair_next" => {
+                        if let Ok(cat) = self.catalog.read() {
+                            let pick_opt = |pool: &[String], prob: f32, r: &mut Rng64| {
+                                if pool.is_empty() || !r.chance(prob) {
+                                    None
+                                } else {
+                                    Some(pool[r.range_usize(pool.len())].clone())
+                                }
+                            };
+                            data.appearance.hair_base = pick_opt(&cat.hair_layers.base, 1.0, &mut rng);
+                            data.appearance.hair_back = pick_opt(&cat.hair_layers.back, 0.75, &mut rng);
+                            data.appearance.hair_front = pick_opt(&cat.hair_layers.front, 0.85, &mut rng);
+                            data.appearance.hair_bangs = pick_opt(&cat.hair_layers.bangs, 0.80, &mut rng);
+                            data.appearance.hair_extra = pick_opt(&cat.hair_layers.extra, 0.25, &mut rng);
+                        }
+                        "¡Nuevo peinado aplicado!"
+                    }
+                    "edit.hair_color" => {
+                        data.genetics.eumelanin = rng.next_f32();
+                        data.genetics.pheomelanin = rng.next_f32();
+                        "¡Nuevo color de pelo (ColorPalette.HAIR) aplicado!"
+                    }
+                    "edit.clothing_next" => {
+                        if let Ok(cat) = self.catalog.read() {
+                            data.appearance.clothing =
+                                cat.pick_clothing(data.gender, &data.profession, &mut rng);
+                        }
+                        "¡Nueva ropa aplicada!"
+                    }
+                    _ => {
+                        data.appearance.eye_style = (data.appearance.eye_style + 1) % 11;
+                        "¡Nuevo estilo de ojos aplicado!"
+                    }
+                };
+                let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                self.broadcast_villager_snapshot(host, entity_id, &data);
+                self.send_feedback(
+                    host,
+                    player_uuid,
+                    entity_id,
+                    &data,
+                    &viewer,
+                    held_item_id,
+                    Some(speech.to_owned()),
+                    0,
+                    true,
+                    None,
+                    false,
+                    via_chest_menu,
+                );
+            }
             _ => {}
         }
     }
@@ -1315,6 +1660,171 @@ impl Hooks for McaMod {
             LISTENER_GIFTS => cat.load_gifts(event.files),
             LISTENER_DIALOGUES => cat.load_dialogues(event.files),
             LISTENER_LANG => cat.load_lang(event.files),
+            "inventory" => {
+                if let Ok(mut q) = self.pending_inv_opens.lock() {
+                    q.push(PendingInventoryOpen {
+                        player_uuid,
+                        player_name: player_name.clone(),
+                        entity_id,
+                    });
+                }
+                self.send_feedback(
+                    host,
+                    player_uuid,
+                    entity_id,
+                    &data,
+                    &viewer,
+                    held_item_id,
+                    None,
+                    0,
+                    true,
+                    None,
+                    true,
+                    via_chest_menu,
+                );
+            }
+            "guard" => {
+                data.is_guard = !data.is_guard;
+                if data.is_guard {
+                    data.chore = Chore::None;
+                    data.chore_owner = None;
+                }
+                let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                self.sync_tracking_sets(entity_id, &data);
+                let speech = if data.is_guard {
+                    "¡A tus órdenes! Vigilaré la aldea y atacaré a los monstruos cercanos.".to_owned()
+                } else {
+                    "Dejaré de hacer guardia por ahora.".to_owned()
+                };
+                self.send_feedback(
+                    host,
+                    player_uuid,
+                    entity_id,
+                    &data,
+                    &viewer,
+                    held_item_id,
+                    Some(speech),
+                    0,
+                    true,
+                    None,
+                    false,
+                    via_chest_menu,
+                );
+            }
+            cmd if cmd.starts_with("chore.") => {
+                let chore = Chore::by_command(cmd.strip_prefix("chore.").unwrap_or("none"))
+                    .unwrap_or(Chore::None);
+                if chore != Chore::None && inv_find_chore_tool(&data.inventory, chore).is_none() {
+                    let speech = format!(
+                        "{} (Abre mi Inventario y haz clic en la herramienta para entregármela).",
+                        chore.missing_tool_es()
+                    );
+                    self.send_feedback(
+                        host,
+                        player_uuid,
+                        entity_id,
+                        &data,
+                        &viewer,
+                        held_item_id,
+                        Some(speech),
+                        0,
+                        false,
+                        None,
+                        false,
+                        via_chest_menu,
+                    );
+                    return;
+                }
+                data.chore = chore;
+                data.chore_owner = if chore == Chore::None {
+                    None
+                } else {
+                    Some(viewer.clone())
+                };
+                if chore != Chore::None {
+                    data.move_state = MoveState::Move;
+                    data.follow_player = None;
+                }
+                let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                self.sync_tracking_sets(entity_id, &data);
+                let speech = if chore == Chore::None {
+                    "He dejado mi tarea actual.".to_owned()
+                } else {
+                    format!(
+                        "¡En marcha! Empezaré a {} y guardaré todo en mi inventario.",
+                        chore.label_es().to_lowercase()
+                    )
+                };
+                self.send_feedback(
+                    host,
+                    player_uuid,
+                    entity_id,
+                    &data,
+                    &viewer,
+                    held_item_id,
+                    Some(speech),
+                    0,
+                    true,
+                    None,
+                    false,
+                    via_chest_menu,
+                );
+            }
+            "edit.hair_next" | "edit.hair_color" | "edit.clothing_next" | "edit.eye_next" => {
+                let seed = self.next_seed(player_uuid as u64 ^ (entity_id as u64));
+                let mut rng = Rng64::new(seed);
+                let speech = match command {
+                    "edit.hair_next" => {
+                        if let Ok(cat) = self.catalog.read() {
+                            let pick_opt = |pool: &[String], prob: f32, r: &mut Rng64| {
+                                if pool.is_empty() || !r.chance(prob) {
+                                    None
+                                } else {
+                                    Some(pool[r.range_usize(pool.len())].clone())
+                                }
+                            };
+                            data.appearance.hair_base = pick_opt(&cat.hair_layers.base, 1.0, &mut rng);
+                            data.appearance.hair_back = pick_opt(&cat.hair_layers.back, 0.75, &mut rng);
+                            data.appearance.hair_front = pick_opt(&cat.hair_layers.front, 0.85, &mut rng);
+                            data.appearance.hair_bangs = pick_opt(&cat.hair_layers.bangs, 0.80, &mut rng);
+                            data.appearance.hair_extra = pick_opt(&cat.hair_layers.extra, 0.25, &mut rng);
+                        }
+                        "¡Nuevo peinado aplicado!"
+                    }
+                    "edit.hair_color" => {
+                        data.genetics.eumelanin = rng.next_f32();
+                        data.genetics.pheomelanin = rng.next_f32();
+                        "¡Nuevo color de pelo (ColorPalette.HAIR) aplicado!"
+                    }
+                    "edit.clothing_next" => {
+                        if let Ok(cat) = self.catalog.read() {
+                            data.appearance.clothing =
+                                cat.pick_clothing(data.gender, &data.profession, &mut rng);
+                        }
+                        "¡Nueva ropa aplicada!"
+                    }
+                    _ => {
+                        data.appearance.eye_style = (data.appearance.eye_style + 1) % 11;
+                        "¡Nuevo estilo de ojos aplicado!"
+                    }
+                };
+                let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                self.broadcast_villager_snapshot(host, entity_id, &data);
+                self.send_feedback(
+                    host,
+                    player_uuid,
+                    entity_id,
+                    &data,
+                    &viewer,
+                    held_item_id,
+                    Some(speech.to_owned()),
+                    0,
+                    true,
+                    None,
+                    false,
+                    via_chest_menu,
+                );
+            }
             _ => {}
         }
     }
@@ -1330,8 +1840,13 @@ impl Hooks for McaMod {
         tree.get_or_create_player(&uuid_hex(event.player), event.name);
         save_family_tree(host, tree);
 
+        // Garantizar genoma persistente del jugador para que sus hijos hereden de la misma genética.
+        let mut pf = load_player_family(host, event.player);
+        pf.ensure_genetics(event.player as u64);
+        save_player_family(host, event.player, pf);
+
         let msg = format!(
-            "[MCA] Bienvenido, {}! Horizon MCA v{} (Fase 5A: Familia, Bebés, Árbol y Seguir/Quedarse).",
+            "[MCA] Bienvenido, {}! Horizon MCA v{} (Fidelidad 1:1 + Fase 5B: Inventario, Editor, Tareas y Guardias).",
             event.name, MOD_VERSION
         );
         host.tell(event.player, Text::literal(msg));
@@ -1356,6 +1871,9 @@ impl Hooks for McaMod {
         if let Ok(mut map) = self.trade_armed.write() {
             map.remove(&event.player);
         }
+        if let Ok(mut map) = self.active_inv_menus.write() {
+            map.remove(&event.player);
+        }
     }
 
     fn entity_join_level(
@@ -1369,8 +1887,34 @@ impl Hooks for McaMod {
                 ^ (event.pos[2].to_bits().rotate_left(29));
             let _ = self.ensure_villager_data(host, event.entity, event.kind, pos_mix);
             release_villager_from_interaction(host, event.entity);
+        } else if (is_guard_enemy(event.kind) || is_huntable_animal(event.kind))
+            && let Ok(mut mobs) = self.tracked_mobs.write()
+        {
+            mobs.insert(event.entity, event.kind.to_owned());
         }
         Flow::Continue
+    }
+
+    fn entity_leave_level(
+        &self,
+        _host: &mut dyn Host,
+        event: &mut EntityLeaveLevelEvent<'_>,
+    ) {
+        if let Ok(mut mobs) = self.tracked_mobs.write() {
+            mobs.remove(&event.entity);
+        }
+        if let Ok(mut chores) = self.chore_villagers.write() {
+            chores.remove(&event.entity);
+        }
+        if let Ok(mut guards) = self.guard_villagers.write() {
+            guards.remove(&event.entity);
+        }
+        if let Ok(mut fol) = self.following_villagers.write() {
+            fol.remove(&event.entity);
+        }
+        if let Ok(mut grow) = self.growing_villagers.write() {
+            grow.remove(&event.entity);
+        }
     }
 
     fn player_start_tracking(
@@ -1519,11 +2063,14 @@ impl Hooks for McaMod {
                 } else {
                     // Bebé sacado de Creativo sin registro previo: nace de inmediato
                     let seed = self.next_seed(player.uuid as u64);
+                    let p_gen = pf.ensure_genetics(player.uuid as u64).clone();
+                    let p_traits = pf.traits.clone();
                     let mut b = BabyRecord::conceive(
                         seed,
                         FamilyTree::player_node_id(&viewer),
                         player.name.clone(),
-                        None,
+                        Some(&p_gen),
+                        &p_traits,
                         FamilyTree::player_node_id(&viewer),
                         player.name.clone(),
                         &mca_core::villager::Genetics::default(),
@@ -1669,12 +2216,78 @@ impl Hooks for McaMod {
         let hearts = data.hearts_for(&viewer);
         let relationship = data.relationship_for(&viewer);
         let can_trade = event.kind == "minecraft:villager" && data.can_trade();
+        let emeralds_count = host.count_items("minecraft:emerald");
 
         let is_native = self
             .native_clients
             .read()
             .ok()
             .is_some_and(|set| set.contains(&player.uuid));
+
+        // Uso directo de `mca:comb` o `mca:needle_and_thread` sobre un aldeano (`CombItem` / `NeedleAndThreadItem`)
+        if let Some(ref item_id) = held_id
+            && matches!(item_id.as_str(), "mca:comb" | "mca:needle_and_thread")
+        {
+            if is_native {
+                hold_villager_for_interaction(host, entity_id, player.position);
+                if let Ok(mut map) = self.active_interactions.write() {
+                    map.insert(
+                        player.uuid,
+                        ActiveInteraction {
+                            entity_id,
+                            player_name: player.name.clone(),
+                            is_creative: player.game_mode == 1,
+                            emeralds_count,
+                            held_item,
+                            chest_window: None,
+                            chest_prompt: None,
+                        },
+                    );
+                }
+                let msg = ServerToClient::OpenEditor {
+                    entity_id,
+                    villager: data,
+                    mode: if item_id == "mca:comb" {
+                        "comb".to_owned()
+                    } else {
+                        "needle".to_owned()
+                    },
+                };
+                if let Ok(bytes) = encode_message(&msg) {
+                    let _ = host.net_send_to_player(player.uuid, CHANNEL_S2C, &bytes);
+                }
+            } else {
+                // En Starling Android aplica cambio inmediato de pelo o ropa
+                let mut edited = data;
+                let seed = self.next_seed(player.uuid as u64 ^ (entity_id as u64));
+                let mut rng = Rng64::new(seed);
+                if item_id == "mca:comb" {
+                    if let Ok(cat) = self.catalog.read() {
+                        let pick_opt = |pool: &[String], prob: f32, r: &mut Rng64| {
+                            if pool.is_empty() || !r.chance(prob) {
+                                None
+                            } else {
+                                Some(pool[r.range_usize(pool.len())].clone())
+                            }
+                        };
+                        edited.appearance.hair_base = pick_opt(&cat.hair_layers.base, 1.0, &mut rng);
+                        edited.appearance.hair_back = pick_opt(&cat.hair_layers.back, 0.75, &mut rng);
+                        edited.appearance.hair_front = pick_opt(&cat.hair_layers.front, 0.85, &mut rng);
+                        edited.appearance.hair_bangs = pick_opt(&cat.hair_layers.bangs, 0.80, &mut rng);
+                    }
+                    host.tell(player.uuid, Text::literal(format!("[MCA] Peinado cambiado a {}.", edited.name)));
+                } else {
+                    if let Ok(cat) = self.catalog.read() {
+                        edited.appearance.clothing =
+                            cat.pick_clothing(edited.gender, &edited.profession, &mut rng);
+                    }
+                    host.tell(player.uuid, Text::literal(format!("[MCA] Ropa cambiada a {}.", edited.name)));
+                }
+                let _ = VILLAGER_DATA.set(host, Holder::Entity(entity_id), edited.clone());
+                self.broadcast_villager_snapshot(host, entity_id, &edited);
+            }
+            return Flow::Cancel;
+        }
 
         if is_native {
             hold_villager_for_interaction(host, entity_id, player.position);
@@ -1685,6 +2298,7 @@ impl Hooks for McaMod {
                         entity_id,
                         player_name: player.name.clone(),
                         is_creative: player.game_mode == 1,
+                        emeralds_count,
                         held_item,
                         chest_window: None,
                         chest_prompt: None,
@@ -1697,6 +2311,8 @@ impl Hooks for McaMod {
                 father_name: data.father_name.clone(),
                 mother_name: data.mother_name.clone(),
                 move_state: data.move_state,
+                chore: data.chore,
+                is_guard: data.is_guard,
                 villager: data,
                 player_hearts: hearts,
                 relationship,
@@ -1714,6 +2330,7 @@ impl Hooks for McaMod {
                     player_uuid: player.uuid,
                     player_name: player.name.clone(),
                     is_creative: player.game_mode == 1,
+                    emeralds_count,
                     entity_id,
                     held_item,
                 });
@@ -1763,6 +2380,7 @@ impl Hooks for McaMod {
                             entity_id: req.entity_id,
                             player_name: req.player_name,
                             is_creative: req.is_creative,
+                            emeralds_count: req.emeralds_count,
                             held_item: req.held_item,
                             chest_window: window_id,
                             chest_prompt: None,
@@ -1771,6 +2389,39 @@ impl Hooks for McaMod {
                 }
             } else {
                 release_villager_from_interaction(host, req.entity_id);
+            }
+        }
+
+        // 1B. Abrir menús de inventario de aldeano diferidos (PC y Starling Android)
+        let inv_reqs: Vec<PendingInventoryOpen> = {
+            if let Ok(mut q) = self.pending_inv_opens.lock() {
+                if q.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut *q)
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        for req in inv_reqs {
+            let Ok(Some(data)) = VILLAGER_DATA.get_existing(host, Holder::Entity(req.entity_id))
+            else {
+                continue;
+            };
+            let title = format!("Inventario de {} (clic para dar/sacar)", data.name);
+            let items = build_villager_inventory_items(&data);
+            if let Some(window) = host.open_menu(req.player_uuid, 3, Text::literal(title), items) {
+                if let Ok(mut map) = self.active_inv_menus.write() {
+                    map.insert(
+                        req.player_uuid,
+                        ActiveInventoryMenu {
+                            entity_id: req.entity_id,
+                            player_name: req.player_name,
+                            window,
+                        },
+                    );
+                }
             }
         }
 
@@ -1835,7 +2486,7 @@ impl Hooks for McaMod {
             }
         }
 
-        // 3. Crecimiento natural de hijos (`Child -> Teen -> Adult`) cada 200 ticks (10s)
+        // 3. Crecimiento natural oficial (`AgeState.java`: 4 etapas × 96.000 ticks, respeta `NoAging`)
         if now % 200 == 0 {
             let young: Vec<u32> = self
                 .growing_villagers
@@ -1851,10 +2502,15 @@ impl Hooks for McaMod {
                     }
                     continue;
                 };
+                if data.traits.contains(&Trait::NoAging) {
+                    continue;
+                }
                 data.age_ticks = data.age_ticks.saturating_add(200);
                 let next_stage = match data.age_stage {
-                    AgeStage::Child if data.age_ticks >= 12_000 => Some(AgeStage::Teen),
-                    AgeStage::Teen if data.age_ticks >= 24_000 => Some(AgeStage::Adult),
+                    AgeStage::Baby if data.age_ticks >= AGE_STAGE_TICKS => Some(AgeStage::Toddler),
+                    AgeStage::Toddler if data.age_ticks >= AGE_STAGE_TICKS => Some(AgeStage::Child),
+                    AgeStage::Child if data.age_ticks >= AGE_STAGE_TICKS * 2 => Some(AgeStage::Teen),
+                    AgeStage::Teen if data.age_ticks >= AGE_STAGE_TICKS * 3 => Some(AgeStage::Adult),
                     _ => None,
                 };
                 if let Some(st) = next_stage {
@@ -1867,9 +2523,388 @@ impl Hooks for McaMod {
                 }
             }
         }
+
+        // 4. IA de Guardias cada 10 ticks (0.5s): defiende contra mobs hostiles a ≤ 32 bloques (`GuardEnemiesSensor`)
+        if now % 10 == 0 {
+            let guards: Vec<u32> = self
+                .guard_villagers
+                .read()
+                .ok()
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
+            if !guards.is_empty() {
+                let mobs_snapshot: Vec<(u32, String)> = self
+                    .tracked_mobs
+                    .read()
+                    .ok()
+                    .map(|m| {
+                        m.iter()
+                            .filter(|(_, k)| is_guard_enemy(k))
+                            .map(|(&id, k)| (id, k.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut dead_mobs = Vec::new();
+                for gid in guards {
+                    let Some(g_ref) = host.entity(gid) else {
+                        continue;
+                    };
+                    let Some(gpos) = host.entity_position(g_ref) else {
+                        continue;
+                    };
+                    let Ok(Some(data)) = VILLAGER_DATA.get_existing(host, Holder::Entity(gid))
+                    else {
+                        continue;
+                    };
+                    if !data.is_guard {
+                        continue;
+                    }
+                    let mut best: Option<(u32, [f64; 3], f64)> = None;
+                    for &(mid, _) in &mobs_snapshot {
+                        let Some(m_ref) = host.entity(mid) else {
+                            dead_mobs.push(mid);
+                            continue;
+                        };
+                        let Some(mpos) = host.entity_position(m_ref) else {
+                            continue;
+                        };
+                        let d2 = dist_sq(gpos, mpos);
+                        if d2 <= 32.0 * 32.0 && best.is_none_or(|(_, _, bd2)| d2 < bd2) {
+                            best = Some((mid, mpos, d2));
+                        }
+                    }
+                    if let Some((target_id, tpos, _)) = best {
+                        let dist = step_villager_towards(host, gid, tpos, 2.4);
+                        if dist <= 3.3 {
+                            let dmg = weapon_damage(inv_best_weapon(&data.inventory));
+                            let hp = read_entity_health(host, target_id);
+                            let new_hp = hp - dmg;
+                            if new_hp <= 0.0 {
+                                let _ = host.kill_mob("minecraft:overworld", target_id);
+                                dead_mobs.push(target_id);
+                            } else {
+                                let _ = host.set_mob_health("minecraft:overworld", target_id, new_hp);
+                                let dx = tpos[0] - gpos[0];
+                                let dz = tpos[2] - gpos[2];
+                                let hd = (dx * dx + dz * dz).sqrt().max(0.1);
+                                let _ = host.push_mob(
+                                    "minecraft:overworld",
+                                    target_id,
+                                    [(dx / hd) * 0.35, 0.25, (dz / hd) * 0.35],
+                                );
+                            }
+                            for p in host.server_players() {
+                                if dist_sq(p.position, tpos) < 400.0 {
+                                    let _ = host.play_sound_to(
+                                        p.uuid,
+                                        "minecraft:entity.player.attack.strong",
+                                        "neutral",
+                                        Some(tpos),
+                                        0.85,
+                                        1.0,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if !dead_mobs.is_empty()
+                    && let Ok(mut mobs) = self.tracked_mobs.write()
+                {
+                    for mid in dead_mobs {
+                        mobs.remove(&mid);
+                    }
+                }
+            }
+        }
+
+        // 5. IA de Tareas Autónomas (`Chore`: Harvest, Chop, Hunt, Fish, Prospect) cada 30 ticks (1.5s)
+        if now % 30 == 0 {
+            let workers: Vec<u32> = self
+                .chore_villagers
+                .read()
+                .ok()
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
+            for wid in workers {
+                let holder = Holder::Entity(wid);
+                let Some(w_ref) = host.entity(wid) else {
+                    continue;
+                };
+                let Some(wpos) = host.entity_position(w_ref) else {
+                    continue;
+                };
+                let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, holder) else {
+                    continue;
+                };
+                if data.chore == Chore::None {
+                    self.sync_tracking_sets(wid, &data);
+                    continue;
+                }
+                let owner_uuid = data
+                    .chore_owner
+                    .as_deref()
+                    .and_then(|hex| u128::from_str_radix(hex, 16).ok());
+
+                if inv_find_chore_tool(&data.inventory, data.chore).is_none() {
+                    let msg = format!("<{}> {}", data.name, data.chore.missing_tool_es());
+                    data.chore = Chore::None;
+                    data.chore_owner = None;
+                    let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                    self.sync_tracking_sets(wid, &data);
+                    if let Some(pu) = owner_uuid {
+                        host.tell(pu, Text::literal(msg));
+                    }
+                    continue;
+                }
+
+                let bx = wpos[0].floor() as i32;
+                let by = wpos[1].floor() as i32;
+                let bz = wpos[2].floor() as i32;
+
+                match data.chore {
+                    Chore::Harvest => {
+                        let mut found = None;
+                        'scan_crop: for dy in -1..=2 {
+                            for dx in -6..=6 {
+                                for dz in -6..=6 {
+                                    let p = [bx + dx, by + dy, bz + dz];
+                                    let blk = host.block(p);
+                                    if let Some((max_age, replant, drop_item, qty)) =
+                                        harvestable_crop(&blk)
+                                        && host.block_property(p, "age").as_deref() == Some(max_age)
+                                    {
+                                        found = Some((p, replant, drop_item, qty));
+                                        break 'scan_crop;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((cpos, replant, drop_item, qty)) = found {
+                            let target = [cpos[0] as f64 + 0.5, cpos[1] as f64, cpos[2] as f64 + 0.5];
+                            let d = step_villager_towards(host, wid, target, 2.0);
+                            if d <= 3.2 && set_single_block(host, "minecraft:overworld", cpos, replant) {
+                                inv_add_item(&mut data.inventory, drop_item, qty);
+                                let _ = VILLAGER_DATA.set(host, holder, data);
+                            }
+                        }
+                    }
+                    Chore::Chop => {
+                        let mut found = None;
+                        'scan_log: for dy in 0..=3 {
+                            for dx in -7..=7 {
+                                for dz in -7..=7 {
+                                    let p = [bx + dx, by + dy, bz + dz];
+                                    let blk = host.block(p);
+                                    if is_log_block(&blk) {
+                                        found = Some((p, blk));
+                                        break 'scan_log;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((lpos, log_id)) = found {
+                            let target = [lpos[0] as f64 + 0.5, lpos[1] as f64, lpos[2] as f64 + 0.5];
+                            let d = step_villager_towards(host, wid, target, 2.2);
+                            if d <= 3.6 && set_single_block(host, "minecraft:overworld", lpos, "minecraft:air") {
+                                inv_add_item(&mut data.inventory, &log_id, 1);
+                                let _ = VILLAGER_DATA.set(host, holder, data);
+                            }
+                        }
+                    }
+                    Chore::Hunt => {
+                        let animals: Vec<(u32, String)> = self
+                            .tracked_mobs
+                            .read()
+                            .ok()
+                            .map(|m| {
+                                m.iter()
+                                    .filter(|(_, k)| is_huntable_animal(k))
+                                    .map(|(&id, k)| (id, k.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut best: Option<(u32, String, [f64; 3], f64)> = None;
+                        for (aid, akind) in animals {
+                            let Some(a_ref) = host.entity(aid) else {
+                                continue;
+                            };
+                            let Some(apos) = host.entity_position(a_ref) else {
+                                continue;
+                            };
+                            let d2 = dist_sq(wpos, apos);
+                            if d2 <= 16.0 * 16.0 && best.as_ref().is_none_or(|b| d2 < b.3) {
+                                best = Some((aid, akind, apos, d2));
+                            }
+                        }
+                        if let Some((aid, akind, apos, _)) = best {
+                            let d = step_villager_towards(host, wid, apos, 2.2);
+                            if d <= 3.5 {
+                                let dmg = weapon_damage(inv_best_weapon(&data.inventory));
+                                let new_hp = read_entity_health(host, aid) - dmg;
+                                if new_hp <= 0.0 {
+                                    let _ = host.kill_mob("minecraft:overworld", aid);
+                                    for &(drop_item, qty) in hunting_drops(&akind) {
+                                        inv_add_item(&mut data.inventory, drop_item, qty);
+                                    }
+                                    let _ = VILLAGER_DATA.set(host, holder, data);
+                                    if let Ok(mut mobs) = self.tracked_mobs.write() {
+                                        mobs.remove(&aid);
+                                    }
+                                } else {
+                                    let _ = host.set_mob_health("minecraft:overworld", aid, new_hp);
+                                }
+                            }
+                        }
+                    }
+                    Chore::Fish => {
+                        let mut water = None;
+                        'scan_water: for dy in -2..=1 {
+                            for dx in -8..=8 {
+                                for dz in -8..=8 {
+                                    let p = [bx + dx, by + dy, bz + dz];
+                                    if host.block(p) == "minecraft:water" {
+                                        water = Some(p);
+                                        break 'scan_water;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(wblk) = water {
+                            let target = [wblk[0] as f64 + 0.5, wblk[1] as f64 + 1.0, wblk[2] as f64 + 0.5];
+                            let d = step_villager_towards(host, wid, target, 2.5);
+                            if d <= 4.5 && now % 90 == 0 {
+                                let mut rng = Rng64::new(self.next_seed(now ^ wid as u64));
+                                let catch = roll_fishing_catch(&mut rng);
+                                inv_add_item(&mut data.inventory, catch, 1);
+                                let _ = VILLAGER_DATA.set(host, holder, data);
+                                if let Some(pu) = owner_uuid {
+                                    let _ = host.play_sound_to(
+                                        pu,
+                                        "minecraft:entity.fishing_bobber.splash",
+                                        "neutral",
+                                        Some(target),
+                                        0.7,
+                                        1.1,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Chore::Prospect => {
+                        if now % 90 == 0 {
+                            let mut found_ore = None;
+                            'scan_ore: for dy in -4..=3 {
+                                for dx in -6..=6 {
+                                    for dz in -6..=6 {
+                                        let p = [bx + dx, by + dy, bz + dz];
+                                        let blk = host.block(p);
+                                        if let Some(ore_lbl) = prospect_ore_label(&blk) {
+                                            found_ore = Some((p, ore_lbl));
+                                            break 'scan_ore;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(pu) = owner_uuid {
+                                if let Some((opos, lbl)) = found_ore {
+                                    host.tell(
+                                        pu,
+                                        Text::literal(format!(
+                                            "<{}> ¡Detecté mena de {} cerca de ({}, {}, {})!",
+                                            data.name, lbl, opos[0], opos[1], opos[2]
+                                        )),
+                                    );
+                                } else {
+                                    host.tell(
+                                        pu,
+                                        Text::literal(format!(
+                                            "<{}> No encuentro minerales cerca de aquí.",
+                                            data.name
+                                        )),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Chore::None => {}
+                }
+            }
+        }
     }
 
     fn menu_clicked(&self, host: &mut dyn Host, event: &mut MenuClickedEvent) {
+        // 1. Menú de inventario persistente del aldeano (PC y Starling Android)
+        let inv_session = self
+            .active_inv_menus
+            .read()
+            .ok()
+            .and_then(|map| map.get(&event.uuid).cloned());
+        if let Some(inv_sess) = inv_session
+            && inv_sess.window == event.window
+        {
+            let Ok(slot) = usize::try_from(event.slot) else {
+                return;
+            };
+            let holder = Holder::Entity(inv_sess.entity_id);
+            let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, holder) else {
+                host.close_menu(event.uuid);
+                return;
+            };
+            if data.inventory.len() < VILLAGER_INVENTORY_SIZE {
+                data.inventory.resize(VILLAGER_INVENTORY_SIZE, None);
+            }
+
+            if slot < VILLAGER_INVENTORY_SIZE {
+                // Retirar stack del aldeano hacia el jugador
+                if let Some(st) = data.inventory[slot].take() {
+                    let mut give = ItemStack::new(&st.item, st.count);
+                    give.damage = st.damage;
+                    if let Some(leftover) = host.give_stack(event.uuid, give) {
+                        data.inventory[slot] = Some(StoredStack {
+                            item: leftover.item.to_string(),
+                            count: leftover.count,
+                            damage: leftover.damage,
+                        });
+                    }
+                    let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                    host.set_menu_items(event.uuid, build_villager_inventory_items(&data));
+                }
+            } else if slot < VILLAGER_INVENTORY_SIZE + 36 {
+                // Depositar stack desde el inventario del jugador hacia el aldeano
+                let p_idx = if slot < VILLAGER_INVENTORY_SIZE + 27 {
+                    slot - VILLAGER_INVENTORY_SIZE + 9
+                } else {
+                    slot - (VILLAGER_INVENTORY_SIZE + 27)
+                };
+                if let Some(stacks) = host.player_stacks(event.uuid)
+                    && let Some(Some(st)) = stacks.get(p_idx)
+                    && st.count > 0
+                {
+                    let item_id = st.item.to_string();
+                    let qty = st.count;
+                    if inv_add_item(&mut data.inventory, &item_id, qty) {
+                        let _ = host.run_command(&format!(
+                            "clear {} {} {}",
+                            inv_sess.player_name, item_id, qty
+                        ));
+                        let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                        host.set_menu_items(event.uuid, build_villager_inventory_items(&data));
+                    } else {
+                        host.tell(
+                            event.uuid,
+                            Text::literal(format!(
+                                "[MCA] El inventario de {} está lleno.",
+                                data.name
+                            )),
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2. Menú cofre social de Starling (Android)
         let session = self
             .active_interactions
             .read()
@@ -1988,11 +3023,57 @@ impl Hooks for McaMod {
                         true,
                     );
                 }
+                StarlingSlotAction::Inventory => {
+                    self.handle_villager_command(
+                        host,
+                        event.uuid,
+                        session.entity_id,
+                        "inventory",
+                        true,
+                    );
+                }
+                StarlingSlotAction::CycleChore => {
+                    let current = VILLAGER_DATA
+                        .get_existing(host, Holder::Entity(session.entity_id))
+                        .ok()
+                        .flatten()
+                        .map(|d| d.chore)
+                        .unwrap_or(Chore::None);
+                    let next_cmd = match current {
+                        Chore::None => "chore.harvest",
+                        Chore::Harvest => "chore.chop",
+                        Chore::Chop => "chore.hunt",
+                        Chore::Hunt => "chore.fish",
+                        Chore::Fish => "chore.prospect",
+                        Chore::Prospect => "chore.none",
+                    };
+                    self.handle_villager_command(
+                        host,
+                        event.uuid,
+                        session.entity_id,
+                        next_cmd,
+                        true,
+                    );
+                }
+                StarlingSlotAction::ToggleGuard => {
+                    self.handle_villager_command(
+                        host,
+                        event.uuid,
+                        session.entity_id,
+                        "guard",
+                        true,
+                    );
+                }
             }
         }
     }
 
     fn menu_closed(&self, host: &mut dyn Host, event: &mut MenuClosedEvent) {
+        if let Ok(mut map) = self.active_inv_menus.write()
+            && map.get(&event.uuid).is_some_and(|s| s.window == event.window)
+        {
+            map.remove(&event.uuid);
+        }
         let released = self.active_interactions.write().ok().and_then(|mut map| {
             if map
                 .get(&event.uuid)
@@ -2150,6 +3231,11 @@ impl Hooks for McaMod {
             .push(NativeCommand::new("mca propose <target:word>"));
         event.commands.push(NativeCommand::new("mca accept"));
         event.commands.push(NativeCommand::new("mca divorce"));
+        event
+            .commands
+            .push(NativeCommand::new("mca chore <task:word>"));
+        event.commands.push(NativeCommand::new("mca guard"));
+        event.commands.push(NativeCommand::new("mca inv"));
         event.commands.push(NativeCommand::new("mca help"));
     }
 
@@ -2239,7 +3325,14 @@ impl Hooks for McaMod {
                     let Ok(cat) = self.catalog.read() else {
                         return Flow::Cancel;
                     };
-                    VillagerData::generate(seed, gender, &prof, &cat)
+                    VillagerData::generate_in_world(
+                        seed,
+                        gender,
+                        &prof,
+                        &cat,
+                        None,
+                        event.player.position[1],
+                    )
                 };
 
                 let vdata_nbt: Compound = [
@@ -2406,12 +3499,7 @@ impl Hooks for McaMod {
                     .and_then(|m| m.get(&player_id).copied())
                     && let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, Holder::Entity(eid))
                 {
-                    let next = match data.age_stage {
-                        AgeStage::Baby | AgeStage::Toddler => Some(AgeStage::Child),
-                        AgeStage::Child => Some(AgeStage::Teen),
-                        AgeStage::Teen => Some(AgeStage::Adult),
-                        AgeStage::Adult => None,
-                    };
+                    let next = data.age_stage.next_stage();
                     if let Some(st) = next {
                         data.age_stage = st;
                         let name = data.name.clone();
@@ -2545,11 +3633,100 @@ impl Hooks for McaMod {
                     Text::literal(format!("[MCA] Te has divorciado de {sp_name}.")),
                 );
             }
+            McaCommand::Chore(chore) => {
+                let Some(eid) = self
+                    .last_interacted
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&player_id).copied())
+                else {
+                    host.tell(
+                        player_id,
+                        Text::literal("[MCA] Primero haz clic derecho en un aldeano."),
+                    );
+                    return Flow::Cancel;
+                };
+                let holder = Holder::Entity(eid);
+                let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, holder) else {
+                    return Flow::Cancel;
+                };
+                if chore != Chore::None && inv_find_chore_tool(&data.inventory, chore).is_none() {
+                    host.tell(
+                        player_id,
+                        Text::literal(format!("<{}> {}", data.name, chore.missing_tool_es())),
+                    );
+                    return Flow::Cancel;
+                }
+                data.chore = chore;
+                data.chore_owner = if chore == Chore::None {
+                    None
+                } else {
+                    Some(viewer.clone())
+                };
+                let vname = data.name.clone();
+                let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                self.sync_tracking_sets(eid, &data);
+                host.tell(
+                    player_id,
+                    Text::literal(format!(
+                        "[MCA] Tarea de {vname} cambiada a: {}.",
+                        chore.label_es()
+                    )),
+                );
+            }
+            McaCommand::Guard => {
+                let Some(eid) = self
+                    .last_interacted
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&player_id).copied())
+                else {
+                    host.tell(
+                        player_id,
+                        Text::literal("[MCA] Primero haz clic derecho en un aldeano."),
+                    );
+                    return Flow::Cancel;
+                };
+                let holder = Holder::Entity(eid);
+                let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, holder) else {
+                    return Flow::Cancel;
+                };
+                data.is_guard = !data.is_guard;
+                let state_str = if data.is_guard { "ACTIVO" } else { "INACTIVO" };
+                let vname = data.name.clone();
+                let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                self.sync_tracking_sets(eid, &data);
+                host.tell(
+                    player_id,
+                    Text::literal(format!("[MCA] Modo Guardia de {vname}: {state_str}.")),
+                );
+            }
+            McaCommand::Inventory => {
+                let Some(eid) = self
+                    .last_interacted
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&player_id).copied())
+                else {
+                    host.tell(
+                        player_id,
+                        Text::literal("[MCA] Primero haz clic derecho en un aldeano."),
+                    );
+                    return Flow::Cancel;
+                };
+                if let Ok(mut q) = self.pending_inv_opens.lock() {
+                    q.push(PendingInventoryOpen {
+                        player_uuid: player_id,
+                        player_name: player_name.clone(),
+                        entity_id: eid,
+                    });
+                }
+            }
             McaCommand::Help => {
                 host.tell(
                     player_id,
                     Text::literal(
-                        "[MCA] Comandos: /mca spawn [male|female] [oficio] | /mca family | /mca name-baby <nombre> | /mca grow | /mca propose <jugador> | /mca accept | /mca divorce | /mca set-hearts <n> | /mca inspect | /mca stats",
+                        "[MCA] Comandos: /mca spawn [male|female] [oficio] | /mca family | /mca name-baby <nombre> | /mca grow | /mca inv | /mca chore <harvest|chop|hunt|fish|prospect|none> | /mca guard | /mca propose <jugador> | /mca accept | /mca divorce | /mca set-hearts <n> | /mca inspect",
                     ),
                 );
             }
@@ -2607,6 +3784,8 @@ impl Hooks for McaMod {
                 mother_name,
                 can_trade,
                 move_state,
+                chore,
+                is_guard,
                 held_item,
             } => {
                 if let Ok(mut cache) = self.client_villagers.write() {
@@ -2628,6 +3807,8 @@ impl Hooks for McaMod {
                         mother_name,
                         can_trade,
                         move_state,
+                        chore,
+                        is_guard,
                         held_item,
                         page: ScreenPage::Main,
                         in_gift_mode: false,
@@ -2679,6 +3860,8 @@ impl Hooks for McaMod {
                 spouse_name,
                 can_trade,
                 move_state,
+                chore,
+                is_guard,
                 held_item,
                 speech,
                 hearts_delta,
@@ -2706,6 +3889,8 @@ impl Hooks for McaMod {
                     state.spouse_name = spouse_name;
                     state.can_trade = can_trade;
                     state.move_state = move_state;
+                    state.chore = chore;
+                    state.is_guard = is_guard;
                     state.held_item = held_item;
                     state.dialogue = None;
                     if state.page == ScreenPage::Dialogue {
@@ -2729,6 +3914,41 @@ impl Hooks for McaMod {
                 {
                     state.family_tree = Some(summary);
                     state.page = ScreenPage::FamilyTree;
+                }
+            }
+            ServerToClient::OpenEditor {
+                entity_id,
+                villager,
+                mode: _,
+            } => {
+                if let Ok(mut cache) = self.client_villagers.write() {
+                    cache.insert(entity_id, villager.clone());
+                }
+                if let Ok(mut ui_guard) = self.client_ui.write() {
+                    *ui_guard = Some(InteractUiState {
+                        entity_id,
+                        spouse_name: villager.spouse_name.clone(),
+                        father_name: villager.father_name.clone(),
+                        mother_name: villager.mother_name.clone(),
+                        can_trade: villager.can_trade(),
+                        move_state: villager.move_state,
+                        chore: villager.chore,
+                        is_guard: villager.is_guard,
+                        villager,
+                        player_hearts: 0,
+                        relationship: RelationshipState::Single,
+                        held_item: None,
+                        page: ScreenPage::Editor,
+                        in_gift_mode: false,
+                        dialogue: None,
+                        family_tree: None,
+                        last_speech: Some("Editor de apariencia: elige pelo, color, ropa u ojos.".to_owned()),
+                        last_delta: None,
+                        last_analysis: None,
+                    });
+                }
+                if !host.mod_screen_open(MOD_SCREEN_ID) {
+                    self.queue_client_action(PendingClientAction::OpenScreen);
                 }
             }
         }
