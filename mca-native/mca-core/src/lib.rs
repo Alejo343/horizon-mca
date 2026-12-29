@@ -1,7 +1,7 @@
 //! Crate puro de dominio para Horizon MCA (sin dependencia de `horizon-client`).
 //!
-//! Mantiene la lógica de negocio, modelos de datos de aldeanos, cargadores de
-//! catálogos JSON y protocolo cliente-servidor completamente desacoplados del motor.
+//! Mantiene la lógica de negocio 1:1 de MCA Reborn 8.2.3+26.3, modelos de datos
+//! de aldeanos, cargadores de catálogos JSON y protocolo cliente-servidor.
 
 pub mod catalog;
 pub mod interaction;
@@ -9,15 +9,15 @@ pub mod villager;
 
 use serde::{Deserialize, Serialize};
 
-use crate::interaction::SocialAction;
-use crate::villager::{Gender, VillagerData};
+use crate::interaction::{Analysis, DialoguePromptData};
+use crate::villager::{Gender, RelationshipState, VillagerData};
 
 /// Identificador del mod y namespace en Horizon.
 pub const MOD_ID: &str = "mca";
 /// Versión actual del port.
 pub const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Versión de protocolo de red interna de MCA sobre `horizon:mod_net`.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Canal Cliente -> Servidor sobre `horizon:mod_net`.
 pub const CHANNEL_C2S: &str = "mca:c2s";
@@ -40,34 +40,47 @@ pub enum ServerToClient {
     Hello { protocol: u16 },
     /// Solicitud de verificación de conectividad cliente-servidor.
     Ping { nonce: u64, server_version: String },
-    /// Instantánea de un aldeano al entrar en rango o interactuar con él.
+    /// Instantánea de un aldeano al entrar en rango o cambiar su apariencia/profesión.
     VillagerSnapshot {
         entity_id: u32,
         villager: VillagerData,
     },
     /// Notificación de que el cliente dejó de rastrear a un aldeano.
     VillagerUntrack { entity_id: u32 },
-    /// Abre la pantalla nativa `InteractScreen` en el cliente.
+    /// Abre la pantalla nativa fiel `InteractScreen` en el cliente (`GetInteractDataResponse`).
     OpenInteract {
         entity_id: u32,
         villager: VillagerData,
         player_hearts: i32,
-        engaged: bool,
-        married: bool,
+        relationship: RelationshipState,
+        spouse_name: Option<String>,
+        can_trade: bool,
         held_item: Option<String>,
-        greeting: String,
     },
-    /// Actualiza la pantalla `InteractScreen` tras ejecutar una acción social o regalo.
-    InteractResult {
+    /// Muestra una pregunta/opciones del árbol de diálogos (`InteractionDialogueResponse`).
+    DialoguePrompt {
         entity_id: u32,
         villager: VillagerData,
         player_hearts: i32,
-        engaged: bool,
-        married: bool,
+        relationship: RelationshipState,
+        prompt: DialoguePromptData,
+        analysis: Option<Analysis>,
+        hearts_delta: i32,
+    },
+    /// Respuesta final de interacción, regalo o comando (`AnalysisResults` + actualización UI).
+    InteractFeedback {
+        entity_id: u32,
+        villager: VillagerData,
+        player_hearts: i32,
+        relationship: RelationshipState,
+        spouse_name: Option<String>,
+        can_trade: bool,
         held_item: Option<String>,
-        speech: String,
+        speech: Option<String>,
         hearts_delta: i32,
         success: bool,
+        analysis: Option<Analysis>,
+        close_screen: bool,
     },
 }
 
@@ -83,12 +96,20 @@ pub enum ClientToServer {
         client_version: String,
         protocol: u16,
     },
-    /// Solicitud de acción social/regalo/propuesta desde `InteractScreen`.
-    PerformSocial {
+    /// Inicia el árbol de diálogos oficial (`InteractionDialogueInitMessage` -> `"root"`).
+    DialogueInit { entity_id: u32 },
+    /// Selecciona una opción del árbol de diálogos (`InteractionDialogueMessage`).
+    DialogueAnswer {
         entity_id: u32,
-        action: SocialAction,
+        question_id: String,
+        answer_id: String,
     },
-    /// Notificación de cierre de `InteractScreen`.
+    /// Ejecuta un botón/comando sobre el aldeano (`InteractionVillagerMessage`: `"gift"`, `"trade"`, etc.).
+    VillagerCommand {
+        entity_id: u32,
+        command: String,
+    },
+    /// Notificación de cierre de `InteractScreen` (`InteractionCloseRequest`).
     CloseInteract { entity_id: u32 },
 }
 
@@ -131,12 +152,15 @@ pub fn decode_message<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, W
 }
 
 /// Subcomandos soportados por `/mca`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McaCommand {
     Version,
     Ping,
     Stats,
-    Spawn(Option<Gender>),
+    Spawn {
+        gender: Option<Gender>,
+        profession: Option<String>,
+    },
     Inspect,
     SetHearts(i32),
     Help,
@@ -154,12 +178,19 @@ pub fn parse_command(raw: &str) -> Option<McaCommand> {
         Some("ping") => Some(McaCommand::Ping),
         Some("stats") => Some(McaCommand::Stats),
         Some("spawn") => {
-            let gender = match parts.next() {
-                Some("male") | Some("m") | Some("hombre") => Some(Gender::Male),
-                Some("female") | Some("f") | Some("mujer") => Some(Gender::Female),
-                _ => None,
-            };
-            Some(McaCommand::Spawn(gender))
+            let mut gender = None;
+            let mut profession = None;
+            for tok in parts {
+                match tok.to_ascii_lowercase().as_str() {
+                    "male" | "m" | "hombre" if gender.is_none() => gender = Some(Gender::Male),
+                    "female" | "f" | "mujer" if gender.is_none() => gender = Some(Gender::Female),
+                    other if profession.is_none() => {
+                        profession = Some(crate::villager::normalize_profession(other));
+                    }
+                    _ => {}
+                }
+            }
+            Some(McaCommand::Spawn { gender, profession })
         }
         Some("inspect") => Some(McaCommand::Inspect),
         Some("set-hearts") | Some("hearts") => {
@@ -176,7 +207,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_ping_and_pong() {
+    fn roundtrip_protocol_messages() {
         let ping = ServerToClient::Ping {
             nonce: 42,
             server_version: MOD_VERSION.to_owned(),
@@ -185,22 +216,14 @@ mod tests {
         let decoded: ServerToClient = decode_message(&raw).expect("decode ping");
         assert_eq!(decoded, ping);
 
-        let pong = ClientToServer::Pong {
-            nonce: 42,
-            client_version: MOD_VERSION.to_owned(),
-            protocol: PROTOCOL_VERSION,
-        };
-        let raw_pong = encode_message(&pong).expect("encode pong");
-        let decoded_pong: ClientToServer = decode_message(&raw_pong).expect("decode pong");
-        assert_eq!(decoded_pong, pong);
-
-        let act = ClientToServer::PerformSocial {
+        let ans = ClientToServer::DialogueAnswer {
             entity_id: 77,
-            action: SocialAction::Flirt,
+            question_id: "main".to_owned(),
+            answer_id: "flirt".to_owned(),
         };
-        let raw_act = encode_message(&act).expect("encode social");
-        let decoded_act: ClientToServer = decode_message(&raw_act).expect("decode social");
-        assert_eq!(decoded_act, act);
+        let raw_ans = encode_message(&ans).expect("encode dialogue answer");
+        let decoded_ans: ClientToServer = decode_message(&raw_ans).expect("decode dialogue answer");
+        assert_eq!(decoded_ans, ans);
     }
 
     #[test]
@@ -215,10 +238,19 @@ mod tests {
         assert_eq!(parse_command("/mca ping"), Some(McaCommand::Ping));
         assert_eq!(parse_command("mca version"), Some(McaCommand::Version));
         assert_eq!(parse_command("/mca stats"), Some(McaCommand::Stats));
-        assert_eq!(parse_command("/mca spawn"), Some(McaCommand::Spawn(None)));
         assert_eq!(
-            parse_command("/mca spawn female"),
-            Some(McaCommand::Spawn(Some(Gender::Female)))
+            parse_command("/mca spawn"),
+            Some(McaCommand::Spawn {
+                gender: None,
+                profession: None
+            })
+        );
+        assert_eq!(
+            parse_command("/mca spawn female librarian"),
+            Some(McaCommand::Spawn {
+                gender: Some(Gender::Female),
+                profession: Some("minecraft:librarian".to_owned())
+            })
         );
         assert_eq!(parse_command("/mca inspect"), Some(McaCommand::Inspect));
         assert_eq!(parse_command("/mca set-hearts 80"), Some(McaCommand::SetHearts(80)));

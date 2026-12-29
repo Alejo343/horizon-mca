@@ -1,30 +1,51 @@
-//! Pantalla nativa `InteractScreen` de Horizon MCA (Fase 4).
-//!
-//! Se dibuja sobre `Screen::Mod` (`host.mod_screen() == Some("mca")`) usando las
-//! primitivas GUI del `Host` (`fill`, `text`, `text_width`, `item`). Las acciones
-//! de ratón/teclado se encolan como `PendingClientAction` y se drenan en `frame`
-//! (donde `&mut dyn Host` permite abrir/cerrar la pantalla y enviar paquetes C2S).
+//! Pantalla nativa fiel 1:1 a `InteractScreen.java` + `AbstractDynamicScreen.java`
+//! de MCA Reborn 8.2.3+26.3:
+//! - Sin fondo opaco central: el aldeano 3D permanece totalmente visible frente al jugador.
+//! - Esquina superior izquierda: popups de información (nombre, profesión, ánimo, personalidad,
+//!   rasgos) + íconos originales de `assets/mca/textures/gui.png` (`icons.json`, escala 1.5x)
+//!   con tooltips vanilla (`gui_tooltip`) para corazones, estado civil, genes y último análisis.
+//! - Columna derecha (`x = width - 90`): botones vanilla (`gui/sprites/widget/button*`) según
+//!   `main.json` (`Hablar`, `Interactuar`, `Comerciar`) e `interact.json` (`<`, `Regalar`, `Comerciar`).
+//! - Modo Regalo fiel: al pulsar `Regalar`, deshabilita los demás botones y permite dar el objeto
+//!   en mano con **clic derecho** o **Enter** (`Escape` o `<` sale del modo regalo).
+//! - Cuadro de diálogo interactivo centrado (`InteractScreen.java:311-338`) con pregunta y lista
+//!   clicable de opciones oficiales de `data/mca/dialogues/*.json` resaltadas en dorado al pasar el cursor.
 
-use horizon_client::mod_api::{Host, HudBatch, NativeScreenView};
+use horizon_client::mod_api::{Host, HudBatch, NativeScreenView, Text};
 use mca_core::ClientToServer;
-use mca_core::interaction::SocialAction;
-use mca_core::villager::{Gender, VillagerData};
+use mca_core::interaction::{Analysis, DialoguePromptData};
+use mca_core::villager::{RelationshipState, VillagerData};
 
-/// Identificador propietario de la pantalla modal en Horizon (`host.mod_screen_open(MOD_SCREEN_ID)`).
+/// Identificador propietario de la pantalla modal en Horizon (`host.mod_screen_open`).
 pub const MOD_SCREEN_ID: &str = "mca";
+/// Nombre del slot de imagen dinámica en el atlas GUI de Horizon (`MOD_IMAGE_SPRITE`).
+pub const MOD_IMAGE_SPRITE: &str = "horizon/modimage";
+/// Escala de íconos exacta de `AbstractDynamicScreen.iconScale = 1.5f`.
+const ICON_SCALE: f32 = 1.5;
 
-/// Estado en cliente de la conversación abierta en `InteractScreen`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenPage {
+    Main,
+    Interact,
+    Dialogue,
+}
+
+/// Estado en cliente de `InteractScreen`.
 #[derive(Clone, Debug)]
 pub struct InteractUiState {
     pub entity_id: u32,
     pub villager: VillagerData,
     pub player_hearts: i32,
-    pub engaged: bool,
-    pub married: bool,
+    pub relationship: RelationshipState,
+    pub spouse_name: Option<String>,
+    pub can_trade: bool,
     pub held_item: Option<String>,
-    pub speech: String,
+    pub page: ScreenPage,
+    pub in_gift_mode: bool,
+    pub dialogue: Option<DialoguePromptData>,
+    pub last_speech: Option<String>,
     pub last_delta: Option<(i32, bool)>,
-    pub awaiting_reply: bool,
+    pub last_analysis: Option<Analysis>,
 }
 
 /// Acciones encoladas desde hooks de solo lectura (`screen_*`) para ejecutar en `frame`.
@@ -35,42 +56,104 @@ pub enum PendingClientAction {
     Send(ClientToServer),
 }
 
-struct PanelLayout {
-    panel: [f32; 4],
-    close_btn: [f32; 4],
-    buttons: [(SocialAction, [f32; 4]); 9],
+#[derive(Clone, Copy)]
+struct GuiIcon {
+    u: f32,
+    v: f32,
+    x: f32,
+    y: f32,
 }
 
-fn compute_layout(screen_rect: [f32; 4]) -> PanelLayout {
-    let [rx, ry, rw, rh] = screen_rect;
-    let pw = (rw - 24.0).clamp(248.0, 356.0);
-    let ph = (rh - 24.0).clamp(204.0, 244.0);
-    let px = (rx + (rw - pw) * 0.5).floor();
-    let py = (ry + (rh - ph) * 0.5).floor();
-
-    let close_btn = [px + pw - 26.0, py + 4.0, 20.0, 18.0];
-
-    let pad = 12.0;
-    let gap = 6.0;
-    let grid_top = py + 122.0;
-    let grid_w = pw - pad * 2.0;
-    let btn_w = ((grid_w - gap * 2.0) / 3.0).floor();
-    let btn_h = 28.0;
-
-    let mut buttons = [(SocialAction::Chat, [0.0; 4]); 9];
-    for (idx, &action) in SocialAction::ALL.iter().enumerate() {
-        let col = (idx % 3) as f32;
-        let row = (idx / 3) as f32;
-        let bx = px + pad + col * (btn_w + gap);
-        let by = grid_top + row * (btn_h + gap);
-        buttons[idx] = (action, [bx, by, btn_w, btn_h]);
+/// Coordenadas exactas de `assets/mca/api/gui/icons.json` sobre `textures/gui.png` (256x256).
+fn icon_spec(key: &str) -> GuiIcon {
+    match key {
+        "redHeart" => GuiIcon { u: 80.0, v: 0.0, x: 20.0, y: 120.0 },
+        "blackHeart" => GuiIcon { u: 96.0, v: 0.0, x: 20.0, y: 120.0 },
+        "goldHeart" => GuiIcon { u: 112.0, v: 0.0, x: 20.0, y: 120.0 },
+        "genes" => GuiIcon { u: 176.0, v: 0.0, x: 45.0, y: 145.0 },
+        "analysis" => GuiIcon { u: 32.0, v: 16.0, x: 45.0, y: 120.0 },
+        "married" => GuiIcon { u: 16.0, v: 0.0, x: 20.0, y: 145.0 },
+        "engaged" => GuiIcon { u: 64.0, v: 0.0, x: 20.0, y: 145.0 },
+        "marriedToPlayer" => GuiIcon { u: 0.0, v: 0.0, x: 20.0, y: 145.0 },
+        "notMarried" => GuiIcon { u: 0.0, v: 16.0, x: 20.0, y: 145.0 },
+        "widow" => GuiIcon { u: 48.0, v: 16.0, x: 20.0, y: 145.0 },
+        "promised" => GuiIcon { u: 64.0, v: 16.0, x: 20.0, y: 145.0 },
+        _ => GuiIcon { u: 80.0, v: 0.0, x: 20.0, y: 120.0 },
     }
+}
 
-    PanelLayout {
-        panel: [px, py, pw, ph],
-        close_btn,
-        buttons,
+#[derive(Clone, Debug)]
+struct McaButtonRect {
+    id: &'static str,
+    label: &'static str,
+    rect: [f32; 4],
+    active: bool,
+}
+
+fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButtonRect> {
+    let [rx, ry, rw, _rh] = screen_rect;
+    let right_x = rx + rw - 90.0;
+    let top_y = ry + 10.0;
+    let mut out = Vec::new();
+
+    match state.page {
+        ScreenPage::Main => {
+            // Exactamente `assets/mca/api/gui/main.json`
+            out.push(McaButtonRect {
+                id: "talk",
+                label: "Hablar",
+                rect: [right_x, top_y, 80.0, 20.0],
+                active: true,
+            });
+            out.push(McaButtonRect {
+                id: "interact",
+                label: "Interactuar",
+                rect: [right_x, top_y + 22.0, 80.0, 20.0],
+                active: true,
+            });
+            if state.can_trade {
+                out.push(McaButtonRect {
+                    id: "trade",
+                    label: "Comerciar",
+                    rect: [right_x, top_y + 44.0, 80.0, 20.0],
+                    active: true,
+                });
+            }
+        }
+        ScreenPage::Interact => {
+            // Exactamente `assets/mca/api/gui/interact.json`
+            out.push(McaButtonRect {
+                id: "back",
+                label: "<",
+                rect: [rx + rw - 113.0, top_y, 20.0, 20.0],
+                active: true,
+            });
+            out.push(McaButtonRect {
+                id: "gift",
+                label: "Regalar",
+                rect: [right_x, top_y, 80.0, 20.0],
+                active: !state.in_gift_mode,
+            });
+            if state.can_trade {
+                out.push(McaButtonRect {
+                    id: "trade",
+                    label: "Comerciar",
+                    rect: [right_x, top_y + 22.0, 80.0, 20.0],
+                    active: !state.in_gift_mode,
+                });
+            }
+        }
+        ScreenPage::Dialogue => {
+            // Botón volver al menú principal arriba a la derecha
+            out.push(McaButtonRect {
+                id: "back",
+                label: "<",
+                rect: [rx + rw - 113.0, top_y, 20.0, 20.0],
+                active: true,
+            });
+        }
     }
+    out
 }
 
 fn point_in_rect(pt: [f32; 2], rect: [f32; 4]) -> bool {
@@ -80,26 +163,93 @@ fn point_in_rect(pt: [f32; 2], rect: [f32; 4]) -> bool {
         && pt[1] <= rect[1] + rect[3]
 }
 
-fn draw_border(host: &dyn Host, batch: &mut HudBatch, rect: [f32; 4], color: u32) {
-    let [x, y, w, h] = rect;
-    host.fill(batch, [x, y, w, 1.0], color);
-    host.fill(batch, [x, y + h - 1.0, w, 1.0], color);
-    host.fill(batch, [x, y, 1.0, h], color);
-    host.fill(batch, [x + w - 1.0, y, 1.0, h], color);
+fn draw_vanilla_button(
+    host: &dyn Host,
+    batch: &mut HudBatch,
+    btn: &McaButtonRect,
+    mouse: [f32; 2],
+) {
+    let hovered = btn.active && point_in_rect(mouse, btn.rect);
+    let sprite = if !btn.active {
+        "gui/sprites/widget/button_disabled"
+    } else if hovered {
+        "gui/sprites/widget/button_highlighted"
+    } else {
+        "gui/sprites/widget/button"
+    };
+
+    host.gui_nine_slice(batch, sprite, btn.rect, 0xFFFF_FFFF);
+
+    let text_rgb = if !btn.active {
+        0xA0A0A0
+    } else if hovered {
+        0xFFFFA0
+    } else {
+        0xFFFFFF
+    };
+    let tw = host.text_width(btn.label);
+    let tx = btn.rect[0] + (btn.rect[2] - tw) * 0.5;
+    let ty = btn.rect[1] + (btn.rect[3] - 8.0) * 0.5;
+    host.text(batch, btn.label, [tx, ty], text_rgb, true);
+}
+
+/// Dibuja una etiqueta flotante estilo tooltip MCA (borde violeta-índigo translúcido, sin tapar el centro).
+fn draw_info_pill(
+    host: &dyn Host,
+    batch: &mut HudBatch,
+    text: &str,
+    x: f32,
+    y: f32,
+    rgb: u32,
+) -> [f32; 4] {
+    let tw = host.text_width(text);
+    let rect = [x, y, tw + 10.0, 15.0];
+    host.fill(batch, rect, 0xD810_0010);
+    // Borde sutil estilo tooltip vanilla de Minecraft
+    let [rx, ry, rw, rh] = rect;
+    host.fill(batch, [rx, ry, rw, 1.0], 0xCC50_00FF);
+    host.fill(batch, [rx, ry + rh - 1.0, rw, 1.0], 0xCC28_007F);
+    host.fill(batch, [rx, ry, 1.0, rh], 0xCC3C_00BF);
+    host.fill(batch, [rx + rw - 1.0, ry, 1.0, rh], 0xCC3C_00BF);
+    host.text(batch, text, [x + 5.0, y + 3.5], rgb, true);
+    rect
+}
+
+fn draw_mca_icon(
+    host: &dyn Host,
+    batch: &mut HudBatch,
+    key: &str,
+    has_gui_atlas: bool,
+    fallback_rgb: u32,
+) -> [f32; 4] {
+    let spec = icon_spec(key);
+    let size = 16.0 * ICON_SCALE;
+    let dst = [spec.x, spec.y, size, size];
+    if has_gui_atlas {
+        let _ = host.sprite(
+            batch,
+            MOD_IMAGE_SPRITE,
+            [spec.u, spec.v, 16.0, 16.0],
+            dst,
+        );
+    } else {
+        host.fill(batch, dst, 0xCC18_1C28);
+        host.fill(batch, [dst[0] + 4.0, dst[1] + 4.0, size - 8.0, size - 8.0], 0xFF00_0000 | fallback_rgb);
+    }
+    dst
 }
 
 fn wrap_lines(host: &dyn Host, text: &str, max_width: f32, max_lines: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = String::new();
-
     for word in text.split_whitespace() {
         let candidate = if current.is_empty() {
             word.to_owned()
         } else {
             format!("{current} {word}")
         };
-        let on_last_line = lines.len() + 1 >= max_lines;
-        if on_last_line || host.text_width(&candidate) <= max_width || current.is_empty() {
+        let on_last = lines.len() + 1 >= max_lines;
+        if on_last || host.text_width(&candidate) <= max_width || current.is_empty() {
             current = candidate;
         } else {
             lines.push(current);
@@ -108,15 +258,6 @@ fn wrap_lines(host: &dyn Host, text: &str, max_width: f32, max_lines: usize) -> 
     }
     if !current.is_empty() && lines.len() < max_lines {
         lines.push(current);
-    }
-
-    if let Some(last) = lines.last_mut()
-        && host.text_width(last) > max_width
-    {
-        while !last.is_empty() && host.text_width(&format!("{last}...")) > max_width {
-            last.pop();
-        }
-        last.push_str("...");
     }
     lines
 }
@@ -129,261 +270,329 @@ fn short_item_name(item_id: &str) -> String {
         .replace('_', " ")
 }
 
-fn is_ring_item(item_id: &str) -> bool {
-    matches!(
-        item_id,
-        "mca:engagement_ring"
-            | "mca:engagement_ring_rg"
-            | "mca:wedding_ring"
-            | "mca:wedding_ring_rg"
-    )
-}
-
-/// Dibuja la pantalla `InteractScreen` completa.
+/// Dibuja `InteractScreen` fiel a MCA Reborn 8.2.3+26.3.
 pub fn render_interact_screen(
     host: &dyn Host,
     batch: &mut HudBatch,
     screen: &NativeScreenView<'_>,
     state: &InteractUiState,
+    has_gui_atlas: bool,
 ) {
-    let layout = compute_layout(screen.rect);
-    let [px, py, pw, ph] = layout.panel;
+    let [rx, ry, rw, rh] = screen.rect;
     let mouse = screen.mouse;
 
-    // 1. Fondo atenuado sobre el mundo
-    host.fill(batch, screen.rect, 0x88080A12);
-
-    // 2. Cuerpo del panel + sombra exterior
-    host.fill(batch, [px - 2.0, py - 2.0, pw + 4.0, ph + 4.0], 0xAA04050A);
-    host.fill(batch, layout.panel, 0xF0171B26);
-    draw_border(host, batch, layout.panel, 0xFF3E4660);
-
-    // 3. Cabecera con nombre, género y estado civil
-    let accent = if state.married {
-        0xFFE85D82
-    } else if state.engaged {
-        0xFFF2C14E
-    } else {
-        0xFF5694D6
-    };
-    host.fill(batch, [px + 1.0, py + 1.0, pw - 2.0, 26.0], 0xFF22283A);
-    host.fill(batch, [px + 1.0, py + 26.0, pw - 2.0, 2.0], accent);
-
-    let gender_tag = match state.villager.gender {
-        Gender::Male => "Hombre",
-        Gender::Female => "Mujer",
-    };
-    let status_tag = if state.married {
-        "  ♥ Casados"
-    } else if state.engaged {
-        "  * Comprometidos"
-    } else {
-        ""
-    };
-    let title = format!("{} ({gender_tag}){status_tag}", state.villager.name);
-    host.text(batch, &title, [px + 10.0, py + 9.0], 0xFFFFFF, true);
-
-    // Botón cerrar [X]
-    let close_hover = point_in_rect(mouse, layout.close_btn);
-    let close_bg = if close_hover { 0xFFC73E4D } else { 0xFF31394F };
-    host.fill(batch, layout.close_btn, close_bg);
-    draw_border(host, batch, layout.close_btn, 0xFF535E7D);
-    let x_w = host.text_width("X");
-    host.text(
-        batch,
-        "X",
-        [
-            layout.close_btn[0] + (layout.close_btn[2] - x_w) * 0.5,
-            layout.close_btn[1] + 5.0,
-        ],
-        0xFFFFFF,
-        true,
-    );
-
-    // 4. Barra de corazones y perfil del aldeano
-    let strip_y = py + 34.0;
-    let bar_x = px + 12.0;
-    let bar_w = 132.0;
-    let bar_h = 10.0;
-
-    // Etiqueta corazones + delta de la última acción
-    let hearts_color = if state.player_hearts >= 100 {
-        0xFFF7C948
-    } else if state.player_hearts >= 0 {
-        0xFFFF7A9B
-    } else {
-        0xFFB0B7C8
-    };
-    let hearts_label = match state.last_delta {
-        Some((delta, _)) if delta > 0 => format!("Corazones: {} (+{delta})", state.player_hearts),
-        Some((delta, _)) if delta < 0 => format!("Corazones: {} ({delta})", state.player_hearts),
-        _ => format!("Corazones: {}", state.player_hearts),
-    };
-    host.text(batch, &hearts_label, [bar_x, strip_y], hearts_color, true);
-
-    // Barra de progreso 0..100 corazones
-    let bar_y = strip_y + 12.0;
-    host.fill(batch, [bar_x, bar_y, bar_w, bar_h], 0xFF0E111A);
-    draw_border(host, batch, [bar_x, bar_y, bar_w, bar_h], 0xFF3A435C);
-    let ratio = (state.player_hearts.clamp(0, 100) as f32) / 100.0;
-    if ratio > 0.0 {
-        let fill_color = if state.player_hearts >= 100 {
-            0xFFEBB63E
+    // 1. Esquina superior izquierda: popups de información del aldeano (`InteractScreen.drawTextPopups`)
+    let top_label = if state.in_gift_mode {
+        if let Some(ref item) = state.held_item {
+            format!(
+                "Modo Regalo: clic derecho o Enter para dar {}",
+                short_item_name(item)
+            )
         } else {
-            0xFFE24E78
-        };
-        host.fill(
-            batch,
-            [bar_x + 1.0, bar_y + 1.0, (bar_w - 2.0) * ratio, bar_h - 2.0],
-            fill_color,
-        );
-    }
-
-    // Perfil derecho: personalidad, ánimo y rasgos
-    let info_x = bar_x + bar_w + 14.0;
-    let line1 = format!(
-        "{} | Animo: {}",
-        state.villager.personality.label_es(),
-        state.villager.mood.label_es()
-    );
-    host.text(batch, &line1, [info_x, strip_y], 0xD8E2F2, false);
-
-    let traits_str = if state.villager.traits.is_empty() {
-        "Sin rasgos especiales".to_owned()
+            "Modo Regalo: mano vacia (Esc para salir)".to_owned()
+        }
     } else {
-        state
+        state.villager.name.clone()
+    };
+    draw_info_pill(
+        host,
+        batch,
+        &top_label,
+        rx + 10.0,
+        ry + 12.0,
+        if state.in_gift_mode { 0xFFFF55 } else { 0xFFFFFF },
+    );
+
+    // Profesión
+    draw_info_pill(
+        host,
+        batch,
+        state.villager.profession_label_es(),
+        rx + 10.0,
+        ry + 29.0,
+        0xE0E0E0,
+    );
+
+    // Estado de ánimo (con el color exacto de `MoodGroup.java`)
+    let mood_line = format!("Animo: {}", state.villager.mood.label_es());
+    draw_info_pill(
+        host,
+        batch,
+        &mood_line,
+        rx + 10.0,
+        ry + 46.0,
+        state.villager.mood.color_rgb(),
+    );
+
+    // Personalidad (al pasar el cursor muestra su descripción, igual que `InteractScreen.java:225`)
+    let pers_rect = [rx + 10.0, ry + 63.0, 140.0, 15.0];
+    let pers_line = if point_in_rect(mouse, pers_rect) {
+        state.villager.personality.description_es().to_owned()
+    } else {
+        format!("Personalidad: {}", state.villager.personality.label_es())
+    };
+    draw_info_pill(host, batch, &pers_line, rx + 10.0, ry + 63.0, 0xFFFFFF);
+
+    // Rasgos (si tiene)
+    if !state.villager.traits.is_empty() {
+        let traits_str = state
             .villager
             .traits
             .iter()
             .map(|t| t.label_es())
             .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let line2 = format!("Rasgos: {traits_str}");
-    host.text(batch, &line2, [info_x, strip_y + 12.0], 0x99A6C2, false);
-
-    // 5. Burbuja de diálogo del aldeano
-    let bubble_rect = [px + 12.0, py + 64.0, pw - 24.0, 50.0];
-    let bubble_border = match state.last_delta {
-        Some((d, true)) if d > 0 => 0xFF3E8E63,
-        Some((_, false)) => 0xFF9C414C,
-        _ => 0xFF39425B,
-    };
-    host.fill(batch, bubble_rect, 0xD80E121B);
-    draw_border(host, batch, bubble_rect, bubble_border);
-
-    let speech_lines = wrap_lines(host, &state.speech, bubble_rect[2] - 16.0, 3);
-    for (idx, line) in speech_lines.iter().enumerate() {
-        host.text(
+            .join(", ");
+        draw_info_pill(
+            host,
             batch,
-            line,
-            [bubble_rect[0] + 8.0, bubble_rect[1] + 8.0 + (idx as f32) * 12.0],
-            0xF2F5FA,
-            true,
+            &format!("Rasgos: {traits_str}"),
+            rx + 10.0,
+            ry + 80.0,
+            0xD0D8F0,
         );
     }
 
-    // 6. Cuadrícula 3x3 de acciones sociales
-    let held_is_ring = state.held_item.as_deref().is_some_and(is_ring_item);
-    for &(action, rect) in &layout.buttons {
-        let hovered = point_in_rect(mouse, rect);
-        let locked_hint = !state.married && state.player_hearts < action.min_hearts_hint();
-        let is_empty_gift = action == SocialAction::Gift && state.held_item.is_none();
-        let highlight_ring = action == SocialAction::Propose && held_is_ring && !state.married;
+    // 2. Íconos pixel-art originales de `textures/gui.png` (`InteractScreen.drawIcons`)
+    let heart_key = if state.player_hearts < 0 {
+        "blackHeart"
+    } else if state.player_hearts >= 100 {
+        "goldHeart"
+    } else {
+        "redHeart"
+    };
+    let heart_rect = draw_mca_icon(host, batch, heart_key, has_gui_atlas, 0xE24E78);
 
-        let (bg, border, text_rgb) = if highlight_ring {
-            (
-                if hovered { 0xFF70581E } else { 0xFF524016 },
-                0xFFF2C14E,
-                0xFFFDF3D0,
-            )
-        } else if is_empty_gift {
-            (
-                if hovered { 0xFF242936 } else { 0xFF1C202B },
-                0xFF343B4F,
-                0x8892A8,
-            )
-        } else if hovered {
-            (0xFF33415E, 0xFF7FA8E6, 0xFFFFFF)
-        } else if locked_hint {
-            (0xFF202533, 0xFF3B4258, 0xB0B8CC)
-        } else {
-            (0xFF262D40, 0xFF475370, 0xEAF0FA)
-        };
+    let marriage_key = state.relationship.icon_key();
+    let marriage_rect = draw_mca_icon(host, batch, marriage_key, has_gui_atlas, 0xF2C14E);
 
-        host.fill(batch, rect, bg);
-        draw_border(host, batch, rect, border);
+    let genes_rect = draw_mca_icon(host, batch, "genes", has_gui_atlas, 0x56B8D6);
 
-        let icon_id = if action == SocialAction::Gift {
-            state.held_item.as_deref().unwrap_or(action.icon_item())
-        } else if action == SocialAction::Propose && held_is_ring {
-            state.held_item.as_deref().unwrap_or(action.icon_item())
-        } else {
-            action.icon_item()
-        };
-        let _ = host.item(batch, icon_id, [rect[0] + 5.0, rect[1] + 6.0], 16.0);
+    let analysis_rect = if state.last_analysis.is_some() {
+        Some(draw_mca_icon(host, batch, "analysis", has_gui_atlas, 0x7FD67F))
+    } else {
+        None
+    };
 
-        let label = if action == SocialAction::Gift && is_empty_gift {
-            "Regalar (-)".to_owned()
-        } else if action == SocialAction::Propose && state.married {
-            "Casados ♥".to_owned()
-        } else if locked_hint && action != SocialAction::Propose {
-            format!("{} ({}♥)", action.label_es(), action.min_hearts_hint())
-        } else {
-            action.label_es().to_owned()
-        };
-
-        // Ajuste de ancho para que no salga del botón
-        let max_label_w = rect[2] - 28.0;
-        let mut shown = label;
-        if host.text_width(&shown) > max_label_w {
-            while !shown.is_empty() && host.text_width(&format!("{shown}.")) > max_label_w {
-                shown.pop();
-            }
-            shown.push('.');
-        }
-        host.text(batch, &shown, [rect[0] + 24.0, rect[1] + 10.0], text_rgb, true);
+    // En modo regalo mostramos también el ítem sostenido junto a los íconos
+    if state.in_gift_mode
+        && let Some(ref item_id) = state.held_item
+    {
+        let _ = host.item(batch, item_id, [rx + 80.0, ry + 124.0], 20.0);
     }
 
-    // 7. Pie de página con pista contextual
-    let footer = if state.awaiting_reply {
-        "Esperando respuesta del aldeano...".to_owned()
-    } else if let Some(item_id) = &state.held_item {
-        format!(
-            "En mano: {} | Clic en Regalar/Proponer | Esc: cerrar",
-            short_item_name(item_id)
-        )
-    } else {
-        "Sosten un objeto para regalar o una esmeralda para comerciar | Esc".to_owned()
-    };
-    host.text(batch, &footer, [px + 12.0, py + ph - 15.0], 0x8F9BB5, false);
+    // 3. Botones dinámicos a la derecha (`main.json` / `interact.json`)
+    let buttons = build_buttons(screen.rect, state);
+    for btn in &buttons {
+        draw_vanilla_button(host, batch, btn, mouse);
+    }
+
+    // 4. Cuadro de diálogo interactivo centrado (`InteractScreen.java:311-338`)
+    if state.page == ScreenPage::Dialogue
+        && let Some(ref prompt) = state.dialogue
+    {
+        let q_lines = if prompt.silent && prompt.question_text.is_empty() {
+            Vec::new()
+        } else {
+            wrap_lines(host, &prompt.question_text, 176.0, 4)
+        };
+        let cx = rx + rw * 0.5;
+        let cy = ry + rh * 0.5;
+        let box_top = cy - 52.0 - 11.0 * (q_lines.len() as f32);
+        let box_bottom = cy - 26.0 + 12.0 * (prompt.answers.len() as f32);
+        let box_w = 196.0;
+        let box_x = cx - box_w * 0.5;
+        host.fill(batch, [box_x, box_top, box_w, (box_bottom - box_top).max(40.0)], 0x8800_0000);
+
+        for (idx, line) in q_lines.iter().enumerate() {
+            let lw = host.text_width(line);
+            let ly = box_top + 6.0 + (idx as f32) * 11.0;
+            host.text(batch, line, [cx - lw * 0.5, ly], 0xFFFFFF, true);
+        }
+
+        // Separador horizontal (`InteractScreen.java:326`)
+        let sep_y = cy - 42.0;
+        host.fill(batch, [cx - 82.0, sep_y, 164.0, 1.0], 0xAAFF_FFFF);
+
+        // Respuestas clicables (`hover ? 0xD7D784 : 0xFFFFFF`)
+        let mut ay = cy - 35.0;
+        for (_ans_id, label) in &prompt.answers {
+            let ans_rect = [cx - 94.0, ay - 2.0, 188.0, 12.0];
+            let hover = point_in_rect(mouse, ans_rect);
+            let lw = host.text_width(label);
+            let color = if hover { 0xD7D784 } else { 0xDCDCDC };
+            host.text(batch, label, [cx - lw * 0.5, ay], color, true);
+            ay += 12.0;
+        }
+    } else if let Some(ref speech) = state.last_speech {
+        // Subtítulo en la parte inferior con la última respuesta del aldeano (sin tapar al aldeano)
+        let lines = wrap_lines(host, speech, (rw - 80.0).clamp(180.0, 340.0), 3);
+        let box_w = lines
+            .iter()
+            .map(|l| host.text_width(l))
+            .fold(140.0_f32, f32::max)
+            + 20.0;
+        let box_h = 12.0 + (lines.len() as f32) * 11.0;
+        let bx = rx + (rw - box_w) * 0.5;
+        let by = ry + rh - box_h - 14.0;
+        host.fill(batch, [bx, by, box_w, box_h], 0x9900_0000);
+        for (i, line) in lines.iter().enumerate() {
+            let lw = host.text_width(line);
+            host.text(
+                batch,
+                line,
+                [rx + (rw - lw) * 0.5, by + 6.0 + (i as f32) * 11.0],
+                0xFFFFFF,
+                true,
+            );
+        }
+    }
+
+    // 5. Tooltips vanilla al pasar el cursor sobre cada ícono (`InteractScreen.java:253-309`)
+    if point_in_rect(mouse, heart_rect) {
+        let delta_txt = match state.last_delta {
+            Some((d, _)) if d > 0 => format!("{} corazones (+{d})", state.player_hearts),
+            Some((d, _)) if d < 0 => format!("{} corazones ({d})", state.player_hearts),
+            _ => format!("{} corazones", state.player_hearts),
+        };
+        host.gui_tooltip(batch, &[Text::literal(delta_txt)], mouse);
+    } else if point_in_rect(mouse, marriage_rect) {
+        let label = state.relationship.label_es(state.spouse_name.as_deref());
+        host.gui_tooltip(batch, &[Text::literal(label)], mouse);
+    } else if point_in_rect(mouse, genes_rect) {
+        let g = &state.villager.genetics;
+        let lines = vec![
+            Text::literal("Genes"),
+            Text::literal(format!("Tamano: {:.0}%", g.size * 100.0)),
+            Text::literal(format!("Complexion: {:.0}%", g.width * 100.0)),
+            Text::literal(format!("Melanina (piel): {:.0}%", g.melanin * 100.0)),
+            Text::literal(format!("Hemoglobina: {:.0}%", g.hemoglobin * 100.0)),
+            Text::literal(format!("Eumelanina (pelo): {:.0}%", g.eumelanin * 100.0)),
+            Text::literal(format!("Feomelanina: {:.0}%", g.pheomelanin * 100.0)),
+        ];
+        host.gui_tooltip(batch, &lines, mouse);
+    } else if let Some(a_rect) = analysis_rect
+        && point_in_rect(mouse, a_rect)
+        && let Some(ref analysis) = state.last_analysis
+    {
+        let mut lines = vec![Text::literal("Ultimo analisis de interaccion:")];
+        for (k, v) in &analysis.summands {
+            let sign = if *v > 0 { "+" } else { "" };
+            lines.push(Text::literal(format!(
+                "{}: {sign}{v}",
+                Analysis::label_es(k)
+            )));
+        }
+        lines.push(Text::literal(format!("Total: {:+}", analysis.total())));
+        host.gui_tooltip(batch, &lines, mouse);
+    }
 }
 
-/// Procesa un clic izquierdo sobre `InteractScreen`.
+/// Procesa clics del ratón en `InteractScreen` (izquierdo para botones/respuestas, derecho para modo regalo).
 pub fn handle_click(
     screen: &NativeScreenView<'_>,
     state: &mut InteractUiState,
     button: i32,
 ) -> Option<PendingClientAction> {
+    let mouse = screen.mouse;
+
+    // Clic derecho en Modo Regalo (`InteractScreen.java:127`)
+    if state.in_gift_mode && button == 1 {
+        return Some(PendingClientAction::Send(ClientToServer::VillagerCommand {
+            entity_id: state.entity_id,
+            command: "gift".to_owned(),
+        }));
+    }
+
     if button != 0 {
         return None;
     }
-    let layout = compute_layout(screen.rect);
-    let mouse = screen.mouse;
 
-    if point_in_rect(mouse, layout.close_btn) || !point_in_rect(mouse, layout.panel) {
-        return Some(PendingClientAction::CloseScreen);
-    }
-
-    for &(action, rect) in &layout.buttons {
-        if point_in_rect(mouse, rect) {
-            state.awaiting_reply = true;
-            return Some(PendingClientAction::Send(ClientToServer::PerformSocial {
-                entity_id: state.entity_id,
-                action,
-            }));
+    // 1. Comprobar botones de la columna derecha
+    let buttons = build_buttons(screen.rect, state);
+    for btn in buttons {
+        if btn.active && point_in_rect(mouse, btn.rect) {
+            match btn.id {
+                "talk" => {
+                    state.in_gift_mode = false;
+                    state.page = ScreenPage::Dialogue;
+                    return Some(PendingClientAction::Send(ClientToServer::DialogueInit {
+                        entity_id: state.entity_id,
+                    }));
+                }
+                "interact" => {
+                    state.in_gift_mode = false;
+                    state.dialogue = None;
+                    state.page = ScreenPage::Interact;
+                    return None;
+                }
+                "back" => {
+                    if state.in_gift_mode {
+                        state.in_gift_mode = false;
+                    } else {
+                        state.dialogue = None;
+                        state.page = ScreenPage::Main;
+                    }
+                    return None;
+                }
+                "gift" => {
+                    state.in_gift_mode = true;
+                    return None;
+                }
+                "trade" => {
+                    return Some(PendingClientAction::Send(ClientToServer::VillagerCommand {
+                        entity_id: state.entity_id,
+                        command: "trade".to_owned(),
+                    }));
+                }
+                _ => {}
+            }
         }
     }
 
+    // 2. Comprobar respuestas del diálogo centrado (`InteractScreen.java:120-124`)
+    if state.page == ScreenPage::Dialogue
+        && let Some(ref prompt) = state.dialogue
+    {
+        let [rx, ry, rw, rh] = screen.rect;
+        let cx = rx + rw * 0.5;
+        let cy = ry + rh * 0.5;
+        let mut ay = cy - 35.0;
+        for (ans_id, _) in &prompt.answers {
+            let ans_rect = [cx - 94.0, ay - 2.0, 188.0, 12.0];
+            if point_in_rect(mouse, ans_rect) {
+                return Some(PendingClientAction::Send(ClientToServer::DialogueAnswer {
+                    entity_id: state.entity_id,
+                    question_id: prompt.question_id.clone(),
+                    answer_id: ans_id.clone(),
+                }));
+            }
+            ay += 12.0;
+        }
+    }
+
+    None
+}
+
+/// Procesa teclas en `InteractScreen` (`Escape` sale de modo regalo o cierra, `Enter` regala en modo regalo).
+pub fn handle_key(state: &mut InteractUiState, key: &str, repeat: bool) -> Option<PendingClientAction> {
+    if key.eq_ignore_ascii_case("Escape") {
+        if state.in_gift_mode {
+            state.in_gift_mode = false;
+            return None;
+        }
+        return Some(PendingClientAction::CloseScreen);
+    }
+    if key.eq_ignore_ascii_case("E") && !state.in_gift_mode {
+        return Some(PendingClientAction::CloseScreen);
+    }
+    if state.in_gift_mode
+        && !repeat
+        && (key.eq_ignore_ascii_case("Enter") || key.eq_ignore_ascii_case("NumpadEnter"))
+    {
+        return Some(PendingClientAction::Send(ClientToServer::VillagerCommand {
+            entity_id: state.entity_id,
+            command: "gift".to_owned(),
+        }));
+    }
     None
 }

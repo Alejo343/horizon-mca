@@ -439,6 +439,29 @@ def import_content(upstream_root: Path, out_content: Path) -> None:
     for folder in ["building_types", "dialogues", "gifts", "hair_layers", "loot_table", "mca_names", "skins", "tags", "tasks"]:
         counts[f"data/{folder}"] = copy_tree(src_data / folder, dst_data / folder)
 
+    # 4b. Consolidar traducciones oficiales de MCA (`assets/mca/lang`, `assets/mca_dialogue/lang`
+    #     y los 18 packs `assets/mca_dialogue_<personalidad>/lang`) en `data/mca/mca_lang/`
+    #     para que el servidor y la UI nativa usen los diálogos y textos 100% reales de MCA Reborn.
+    lang_namespaces = ["mca", "mca_dialogue"] + sorted(
+        p.name for p in (res / "assets").iterdir() if p.is_dir() and p.name.startswith("mca_dialogue_")
+    )
+    en_merged: dict[str, str] = {}
+    es_merged: dict[str, str] = {}
+    for ns in lang_namespaces:
+        en_file = res / "assets" / ns / "lang" / "en_us.json"
+        if en_file.exists():
+            en_merged.update(json.loads(en_file.read_text(encoding="utf-8")))
+        es_file = res / "assets" / ns / "lang" / "es_es.json"
+        if es_file.exists():
+            es_merged.update(json.loads(es_file.read_text(encoding="utf-8")))
+    # Guardamos `es_es.json` solo con claves realmente traducidas al español para que el motor
+    # prefiera el diálogo general en español antes que un override de personalidad en inglés,
+    # usando `en_us.json` como respaldo final cuando una clave no exista en español.
+    write_json(dst_data / "mca_lang" / "es_es.json", es_merged)
+    write_json(dst_data / "mca_lang" / "en_us.json", en_merged)
+    counts["data/mca_lang(es_es)"] = len(es_merged)
+    counts["data/mca_lang(en_us)"] = len(en_merged)
+
     # 5. Convertir las 50 recetas 1.21.1 -> 26.3.
     rec_count = 0
     for rp in sorted((src_data / "recipe").glob("*.json")):

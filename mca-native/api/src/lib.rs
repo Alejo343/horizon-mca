@@ -1,21 +1,26 @@
 //! Punto de entrada del Native Trait Mod `mca` para Horizon 26.3.
 //!
-//! Fase 4 (MVP completo — UI InteractScreen + Acciones Sociales + Regalos + Matrimonio + Starling):
+//! Fase 4 (Port fiel 1:1 de MCA Reborn 8.2.3+26.3):
 //! - `AttachmentType<VillagerData>` en `Holder::Entity` con persistencia NBT y `sync: true`.
-//! - Renderizado humanoide 64x64 (`mob_submit`) con piel, ojos/iris genético, parpadeo, ropa y pelo.
-//! - Handshake `Hello`/`HelloAck` para distinguir clientes nativos Horizon (PC) vs Starling (Android).
-//! - Pantalla nativa `InteractScreen` (`Screen::Mod`, id `"mca"`) en PC con barra de corazones,
-//!   perfil, burbuja de diálogo y cuadrícula 3x3 de acciones sociales, regalos y matrimonio.
-//! - Respaldo automático con menú cofre de 3 filas (`open_menu` / `menu_clicked`) para Starling.
-//! - Partículas (`Heart`, `HappyVillager`, `AngryVillager`), sonidos de reacción y consumo de
-//!   ítems en supervivencia.
+//! - Sincronización real de profesiones vanilla (`VillagerData.profession`) y ropa por profesión.
+//! - Renderizado humanoide 64x64 (`mob_submit`) con piel, iris genético, parpadeo, ropa y pelo.
+//! - Motor 1:1 de `Dialogues` (`data/mca/dialogues/*.json`), `GiftType` (`data/mca/gifts/*.json`),
+//!   `GiftSaturation`, `SpecialCaseGift` (ramo y anillos), `Analysis` y traducciones oficiales
+//!   de `mca_lang/es_es.json` (2.500+ líneas de diálogo reales).
+//! - Pantalla nativa fiel `InteractScreen` (`Screen::Mod` id `"mca"`): sin fondo tapando al aldeano,
+//!   popups arriba a la izquierda, íconos reales de `textures/gui.png`, botones vanilla a la derecha
+//!   (`Hablar`, `Interactuar`, `Comerciar`, `Regalar`) y diálogo interactivo centrado.
+//! - Comercio vanilla funcional sobre `minecraft:villager` con profesión (desde el botón `Comerciar`
+//!   o sosteniendo esmeralda).
+//! - Respaldo automático con menú cofre de 3 filas para Starling (Android).
 
 mod renderer;
 mod ui;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use horizon_client::mod_api::{
     AddServerReloadListenersEvent, AttachmentCodec, AttachmentError, AttachmentType, Compound,
@@ -27,33 +32,25 @@ use horizon_client::mod_api::{
     ScreenRenderPostEvent, ServerReloadListenerApplyEvent, StackData, Tag, Text,
 };
 use mca_core::catalog::{McaCatalog, Rng64};
-use mca_core::interaction::{SocialAction, greeting_for, perform_action};
-use mca_core::villager::{Gender, VillagerData};
+use mca_core::interaction::{
+    EvalContext, STARLING_CHEST_ACTIONS, StarlingSlotAction, give_gift, select_dialogue_answer,
+    start_dialogue,
+};
+use mca_core::villager::{Gender, VillagerData, normalize_profession};
 use mca_core::{
     CHANNEL_C2S, CHANNEL_S2C, ClientToServer, MOD_VERSION, McaCommand, PROTOCOL_VERSION,
     ServerToClient, decode_message, encode_message, parse_command, uuid_hex,
 };
 
-use crate::ui::{InteractUiState, MOD_SCREEN_ID, PendingClientAction};
+use crate::ui::{InteractUiState, MOD_SCREEN_ID, PendingClientAction, ScreenPage};
 
 const LISTENER_NAMES: &str = "mca:names";
 const LISTENER_CLOTHING: &str = "mca:clothing";
 const LISTENER_HAIR: &str = "mca:hair_layers";
 const LISTENER_GIFTS: &str = "mca:gifts";
 const LISTENER_DIALOGUES: &str = "mca:dialogues";
+const LISTENER_LANG: &str = "mca:lang";
 
-/// Slots de la cuadrícula de acciones en el menú cofre de 3 filas (Starling / clientes sin mod nativo).
-const CHEST_ACTION_SLOTS: &[(usize, SocialAction)] = &[
-    (10, SocialAction::Chat),
-    (11, SocialAction::Joke),
-    (12, SocialAction::ShakeHand),
-    (13, SocialAction::TellStory),
-    (14, SocialAction::Flirt),
-    (15, SocialAction::Hug),
-    (16, SocialAction::Kiss),
-    (21, SocialAction::Gift),
-    (23, SocialAction::Propose),
-];
 const CHEST_INFO_SLOT: usize = 4;
 const CHEST_CLOSE_SLOT: usize = 26;
 
@@ -87,9 +84,7 @@ struct ActiveInteraction {
     entity_id: u32,
     player_name: String,
     is_creative: bool,
-    /// `(item_id, count)` capturado al abrir la conversación (para Regalar / Proponer).
     held_item: Option<(String, u32)>,
-    /// Ventana de menú cofre abierta, si es cliente sin mod nativo (ej. Starling Android).
     chest_window: Option<i32>,
 }
 
@@ -98,16 +93,20 @@ struct McaMod {
     next_nonce: AtomicU64,
     catalog: RwLock<McaCatalog>,
     last_interacted: RwLock<HashMap<u128, u32>>,
-    /// Jugadores que respondieron `HelloAck` (tienen cliente Horizon nativo con `InteractScreen`).
+    /// Jugadores que respondieron `HelloAck` (cliente Horizon nativo PC con `InteractScreen`).
     native_clients: RwLock<HashSet<u128>>,
-    /// Sesiones de conversación activas en el servidor (nativas y menú cofre Starling).
+    /// Sesiones de interacción activas en servidor.
     active_interactions: RwLock<HashMap<u128, ActiveInteraction>>,
-    /// Caché cliente de aldeanos visibles para el renderizado humanoide 64x64.
+    /// Ventana temporal para abrir el comercio vanilla al pulsar `Comerciar` en `InteractScreen`.
+    trade_armed: RwLock<HashMap<u128, (u32, Instant)>>,
+    /// Caché cliente de aldeanos visibles para render humanoide 64x64.
     client_villagers: RwLock<HashMap<u32, VillagerData>>,
     /// Estado cliente de `InteractScreen` abierto.
     client_ui: RwLock<Option<InteractUiState>>,
     /// Cola de acciones cliente encoladas desde hooks `&dyn Host` y drenadas en `frame`.
     pending_client: Mutex<Vec<PendingClientAction>>,
+    /// Indica si `mca:textures/gui.png` ya se subió a `MOD_IMAGE_SPRITE` en el cliente.
+    gui_atlas_uploaded: AtomicBool,
 }
 
 fn is_mca_villager_kind(kind: &str) -> bool {
@@ -142,6 +141,19 @@ fn apply_visible_name(host: &mut dyn Host, entity_id: u32, name: &str) {
     }
 }
 
+/// Lee `VillagerData.profession` desde el NBT real del aldeano vanilla en Horizon.
+fn read_vanilla_profession(host: &mut dyn Host, entity_id: u32) -> Option<String> {
+    let entity_ref = host.entity(entity_id)?;
+    let nbt = host.entity_nbt(entity_ref)?;
+    let Tag::Compound(vdata) = nbt.get(&"VillagerData".into())? else {
+        return None;
+    };
+    let Tag::String(prof) = vdata.get(&"profession".into())? else {
+        return None;
+    };
+    Some(normalize_profession(&prof.to_string_lossy()))
+}
+
 fn named_stack(item_id: &str, label: &str) -> ItemStack {
     let mut stack = ItemStack::new(item_id, 1);
     let data = StackData {
@@ -155,31 +167,25 @@ fn named_stack(item_id: &str, label: &str) -> ItemStack {
 fn build_starling_chest_items(
     villager: &VillagerData,
     hearts: i32,
-    engaged: bool,
-    married: bool,
+    viewer_hex: &str,
     held_item: Option<&str>,
 ) -> Vec<Option<ItemStack>> {
     let mut slots: Vec<Option<ItemStack>> = vec![None; 27];
-
-    let status = if married {
-        "Casados"
-    } else if engaged {
-        "Comprometidos"
-    } else {
-        "Soltero/a"
-    };
+    let rel = villager.relationship_for(viewer_hex);
     let info_label = format!(
-        "{} | {} corazones | {} | {}",
+        "{} ({}) | {} corazones | {} | {}",
         villager.name,
+        villager.profession_label_es(),
         hearts,
         villager.personality.label_es(),
-        status
+        rel.label_es(villager.spouse_name.as_deref())
     );
     slots[CHEST_INFO_SLOT] = Some(named_stack("minecraft:paper", &info_label));
 
-    for &(slot_idx, action) in CHEST_ACTION_SLOTS {
+    for &(slot_idx, action) in STARLING_CHEST_ACTIONS {
         let (icon, label) = match action {
-            SocialAction::Gift => {
+            StarlingSlotAction::MainAnswer(_, title, icon) => (icon, title.to_owned()),
+            StarlingSlotAction::Gift => {
                 if let Some(item_id) = held_item {
                     let short = item_id
                         .split(':')
@@ -188,28 +194,20 @@ fn build_starling_chest_items(
                         .replace('_', " ");
                     (item_id, format!("Regalar: {short}"))
                 } else {
-                    (action.icon_item(), "Regalar (mano vacia)".to_owned())
+                    ("minecraft:emerald", "Regalar (mano vacia)".to_owned())
                 }
             }
-            SocialAction::Propose => {
-                if married {
-                    (action.icon_item(), "Ya estan casados".to_owned())
-                } else {
+            StarlingSlotAction::Trade => {
+                if villager.can_trade() {
                     (
-                        action.icon_item(),
-                        "Proponer (sosten anillo de compromiso/bodas)".to_owned(),
-                    )
-                }
-            }
-            _ => {
-                let min_h = action.min_hearts_hint();
-                if !married && hearts < min_h {
-                    (
-                        action.icon_item(),
-                        format!("{} (rec. {} corazones)", action.label_es(), min_h),
+                        "minecraft:emerald",
+                        format!("Comerciar ({})", villager.profession_label_es()),
                     )
                 } else {
-                    (action.icon_item(), action.label_es().to_owned())
+                    (
+                        "minecraft:gray_stained_glass_pane",
+                        "Comerciar (sin profesion)".to_owned(),
+                    )
                 }
             }
         };
@@ -240,7 +238,8 @@ impl McaMod {
         }
     }
 
-    /// Garantiza que la entidad tiene `VillagerData` inicializado, guardado y sincronizado.
+    /// Garantiza que la entidad tiene `VillagerData` inicializado, con profesión sincronizada
+    /// desde el NBT vanilla real, guardado y sincronizado.
     fn ensure_villager_data(
         &self,
         host: &mut dyn Host,
@@ -249,15 +248,28 @@ impl McaMod {
         pos_mix: u64,
     ) -> Option<VillagerData> {
         let holder = Holder::Entity(entity_id);
-        if let Ok(Some(existing)) = VILLAGER_DATA.get_existing(host, holder) {
+        let vanilla_prof = if kind == "minecraft:villager" {
+            read_vanilla_profession(host, entity_id)
+        } else {
+            None
+        };
+
+        if let Ok(Some(mut existing)) = VILLAGER_DATA.get_existing(host, holder) {
+            if let Some(ref prof) = vanilla_prof
+                && let Ok(cat) = self.catalog.read()
+                && existing.sync_profession(prof, &cat, self.next_seed(entity_id as u64))
+            {
+                let _ = VILLAGER_DATA.set(host, holder, existing.clone());
+            }
             return Some(existing);
         }
 
         let seed = self.next_seed(pos_mix ^ (entity_id as u64));
         let gender = infer_gender(kind, seed);
+        let prof_str = vanilla_prof.as_deref().unwrap_or("minecraft:none");
         let data = {
             let cat = self.catalog.read().ok()?;
-            VillagerData::generate(seed, gender, "minecraft:none", &cat)
+            VillagerData::generate(seed, gender, prof_str, &cat)
         };
 
         if VILLAGER_DATA.set(host, holder, data.clone()).is_ok() {
@@ -268,17 +280,14 @@ impl McaMod {
         }
     }
 
-    /// Ejecuta una acción social/regalo/propuesta en el servidor (compartido entre UI nativa y Starling).
-    fn execute_social_action(
+    fn resolve_session_player(
         &self,
-        host: &mut dyn Host,
+        host: &dyn Host,
         player_uuid: u128,
         entity_id: u32,
-        action: SocialAction,
-        via_chest_menu: bool,
-    ) {
+    ) -> Option<(String, [f64; 3], bool, Option<String>, bool)> {
         let players = host.server_players();
-        let session_snapshot = self
+        let session = self
             .active_interactions
             .read()
             .ok()
@@ -287,23 +296,13 @@ impl McaMod {
         let (player_name, player_pos, is_creative) =
             if let Some(p) = players.iter().find(|p| p.uuid == player_uuid) {
                 (p.name.clone(), Some(p.position), p.game_mode == 1)
-            } else if let Some(s) = session_snapshot.as_ref() {
+            } else if let Some(s) = session.as_ref() {
                 (s.player_name.clone(), None, s.is_creative)
             } else {
-                return;
+                return None;
             };
 
-        // Verificar que el aldeano existe y está dentro de alcance (8 bloques)
-        let Some(ent_ref) = host.entity(entity_id) else {
-            host.tell(
-                player_uuid,
-                Text::literal("[MCA] Ese aldeano ya no está cerca."),
-            );
-            if via_chest_menu {
-                host.close_menu(player_uuid);
-            }
-            return;
-        };
+        let ent_ref = host.entity(entity_id)?;
         let villager_pos = host
             .entity_position(ent_ref)
             .or(player_pos)
@@ -311,72 +310,33 @@ impl McaMod {
         if let Some(ppos) = player_pos
             && dist_sq(ppos, villager_pos) > 64.0
         {
-            host.tell(
-                player_uuid,
-                Text::literal("[MCA] Estás demasiado lejos del aldeano para hablar."),
-            );
-            if via_chest_menu {
-                host.close_menu(player_uuid);
-            }
-            return;
+            return None;
         }
 
-        let holder = Holder::Entity(entity_id);
-        let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, holder) else {
-            return;
-        };
-
-        let held_item_id = session_snapshot
+        let held_item_id = session
+            .as_ref()
             .filter(|s| s.entity_id == entity_id)
-            .and_then(|s| s.held_item.map(|(id, _)| id));
+            .and_then(|s| s.held_item.as_ref().map(|(id, _)| id.clone()));
+        let is_chest = session
+            .as_ref()
+            .is_some_and(|s| s.chest_window.is_some());
 
-        let viewer = uuid_hex(player_uuid);
-        let seed = self.next_seed(player_uuid as u64 ^ (entity_id as u64));
-        let outcome = {
-            let Ok(cat) = self.catalog.read() else {
-                return;
-            };
-            perform_action(
-                &mut data,
-                &viewer,
-                &player_name,
-                action,
-                held_item_id.as_deref(),
-                &cat,
-                seed,
-            )
-        };
+        Some((player_name, villager_pos, is_creative, held_item_id, is_chest))
+    }
 
-        // Consumir el ítem (regalo / anillo) en supervivencia usando comando silencioso del servidor
-        let mut remaining_held = held_item_id.clone();
-        if let Some(ref item_to_consume) = outcome.consume_item {
-            if !is_creative {
-                let clear_cmd = format!("clear {player_name} {item_to_consume} 1");
-                let _ = host.run_command(&clear_cmd);
-                if let Ok(mut map) = self.active_interactions.write()
-                    && let Some(session) = map.get_mut(&player_uuid)
-                {
-                    if let Some((ref id, ref mut count)) = session.held_item
-                        && id == item_to_consume
-                    {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            session.held_item = None;
-                            remaining_held = None;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Guardar y sincronizar el estado actualizado del aldeano
-        let _ = VILLAGER_DATA.set(host, holder, data.clone());
-
-        let mem = data.memories.get(&viewer).cloned().unwrap_or_default();
+    fn emit_reaction_fx(
+        &self,
+        host: &mut dyn Host,
+        player_uuid: u128,
+        villager_pos: [f64; 3],
+        positive: bool,
+        negative: bool,
+        hearts_delta: i32,
+        married_now: bool,
+        engaged_now: bool,
+    ) {
         let fx_pos = [villager_pos[0], villager_pos[1] + 1.85, villager_pos[2]];
-
-        // Partículas y sonidos visibles tanto en Horizon PC como en Starling Android
-        if outcome.married_now {
+        if married_now {
             let _ = host.send_particles_to(
                 player_uuid,
                 &ParticleOptions::simple(ParticleType::Heart),
@@ -395,14 +355,7 @@ impl McaMod {
                 0.9,
                 1.0,
             );
-            let announcement = format!(
-                "[MCA] ♥ ¡{} y {} se han casado! ¡Felicidades!",
-                player_name, data.name
-            );
-            for p in &players {
-                host.tell(p.uuid, Text::literal(announcement.clone()));
-            }
-        } else if outcome.engaged_now {
+        } else if engaged_now {
             let _ = host.send_particles_to(
                 player_uuid,
                 &ParticleOptions::simple(ParticleType::Heart),
@@ -421,15 +374,15 @@ impl McaMod {
                 0.85,
                 1.15,
             );
-        } else if outcome.success {
-            let particle = if outcome.hearts_delta >= 8 {
+        } else if positive {
+            let ptype = if hearts_delta >= 5 {
                 ParticleType::Heart
             } else {
                 ParticleType::HappyVillager
             };
             let _ = host.send_particles_to(
                 player_uuid,
-                &ParticleOptions::simple(particle),
+                &ParticleOptions::simple(ptype),
                 None,
                 fx_pos,
                 [0.4, 0.4, 0.4],
@@ -445,7 +398,7 @@ impl McaMod {
                 0.9,
                 1.0,
             );
-        } else if outcome.hearts_delta < 0 {
+        } else if negative {
             let _ = host.send_particles_to(
                 player_uuid,
                 &ParticleOptions::simple(ParticleType::AngryVillager),
@@ -465,46 +418,285 @@ impl McaMod {
                 1.0,
             );
         }
+    }
 
-        // Enviar respuesta según el tipo de cliente
-        if via_chest_menu {
-            let delta_str = if outcome.hearts_delta > 0 {
-                format!(" (+{}♥)", outcome.hearts_delta)
-            } else if outcome.hearts_delta < 0 {
-                format!(" ({}♥)", outcome.hearts_delta)
+    fn handle_dialogue_step(
+        &self,
+        host: &mut dyn Host,
+        player_uuid: u128,
+        entity_id: u32,
+        question_and_answer: Option<(&str, &str)>,
+        via_chest_menu: bool,
+    ) {
+        let Some((player_name, villager_pos, _is_creative, held_item_id, _)) =
+            self.resolve_session_player(host, player_uuid, entity_id)
+        else {
+            host.tell(
+                player_uuid,
+                Text::literal("[MCA] Estás demasiado lejos del aldeano."),
+            );
+            if via_chest_menu {
+                host.close_menu(player_uuid);
+            }
+            return;
+        };
+
+        let holder = Holder::Entity(entity_id);
+        let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, holder) else {
+            return;
+        };
+
+        let viewer = uuid_hex(player_uuid);
+        let seed = self.next_seed(player_uuid as u64 ^ (entity_id as u64));
+        let ctx = EvalContext {
+            player_uuid_hex: &viewer,
+            player_name: &player_name,
+            held_item: held_item_id.as_deref(),
+            emeralds_count: 0,
+            day_time: 6000,
+        };
+
+        let out = {
+            let Ok(cat) = self.catalog.read() else {
+                return;
+            };
+            match question_and_answer {
+                None => start_dialogue(&mut data, &ctx, &cat, seed),
+                Some((qid, aid)) => select_dialogue_answer(&mut data, &ctx, &cat, qid, aid, seed),
+            }
+        };
+
+        let _ = VILLAGER_DATA.set(host, holder, data.clone());
+        let hearts = data.hearts_for(&viewer);
+        let relationship = data.relationship_for(&viewer);
+
+        self.emit_reaction_fx(
+            host,
+            player_uuid,
+            villager_pos,
+            out.positive_fx,
+            out.negative_fx,
+            out.hearts_delta,
+            false,
+            false,
+        );
+
+        // Si el aldeano dijo una frase final (no silenciosa), mostrarla en chat como MCA Reborn
+        if let Some(ref speech) = out.speech
+            && out.next_prompt.is_none()
+        {
+            let delta_str = if out.hearts_delta > 0 {
+                format!(" (+{}♥)", out.hearts_delta)
+            } else if out.hearts_delta < 0 {
+                format!(" ({}♥)", out.hearts_delta)
             } else {
                 String::new()
             };
             host.tell(
                 player_uuid,
-                Text::literal(format!(
-                    "[{}] {}{} [Total: {}♥]",
-                    data.name, outcome.speech, delta_str, mem.hearts
-                )),
+                Text::literal(format!("<{}> {}{}", data.name, speech, delta_str)),
             );
-            let updated_items = build_starling_chest_items(
-                &data,
-                mem.hearts,
-                mem.engaged,
-                mem.married,
-                remaining_held.as_deref(),
-            );
-            host.set_menu_items(player_uuid, updated_items);
-        } else {
-            let reply = ServerToClient::InteractResult {
+        }
+
+        if via_chest_menu {
+            let items = build_starling_chest_items(&data, hearts, &viewer, held_item_id.as_deref());
+            host.set_menu_items(player_uuid, items);
+            return;
+        }
+
+        if let Some(prompt) = out.next_prompt {
+            let msg = ServerToClient::DialoguePrompt {
                 entity_id,
                 villager: data,
-                player_hearts: mem.hearts,
-                engaged: mem.engaged,
-                married: mem.married,
-                held_item: remaining_held,
-                speech: outcome.speech,
-                hearts_delta: outcome.hearts_delta,
-                success: outcome.success,
+                player_hearts: hearts,
+                relationship,
+                prompt,
+                analysis: out.analysis,
+                hearts_delta: out.hearts_delta,
             };
-            if let Ok(bytes) = encode_message(&reply) {
+            if let Ok(bytes) = encode_message(&msg) {
                 let _ = host.net_send_to_player(player_uuid, CHANNEL_S2C, &bytes);
             }
+        } else {
+            let msg = ServerToClient::InteractFeedback {
+                entity_id,
+                can_trade: data.can_trade(),
+                spouse_name: data.spouse_name.clone(),
+                villager: data,
+                player_hearts: hearts,
+                relationship,
+                held_item: held_item_id,
+                speech: out.speech,
+                hearts_delta: out.hearts_delta,
+                success: !out.negative_fx,
+                analysis: out.analysis,
+                close_screen: out.close_screen,
+            };
+            if let Ok(bytes) = encode_message(&msg) {
+                let _ = host.net_send_to_player(player_uuid, CHANNEL_S2C, &bytes);
+            }
+        }
+    }
+
+    fn handle_villager_command(
+        &self,
+        host: &mut dyn Host,
+        player_uuid: u128,
+        entity_id: u32,
+        command: &str,
+        via_chest_menu: bool,
+    ) {
+        let Some((player_name, villager_pos, is_creative, held_item_id, _)) =
+            self.resolve_session_player(host, player_uuid, entity_id)
+        else {
+            return;
+        };
+
+        let holder = Holder::Entity(entity_id);
+        let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, holder) else {
+            return;
+        };
+        let viewer = uuid_hex(player_uuid);
+
+        match command {
+            "trade" => {
+                if !data.can_trade() {
+                    let msg = format!(
+                        "<{}> Todavía no tengo profesión para comerciar. Coloca una mesa de trabajo cerca o genera un aldeano con oficio (/mca spawn female librarian).",
+                        data.name
+                    );
+                    host.tell(player_uuid, Text::literal(msg));
+                    return;
+                }
+                if let Ok(mut armed) = self.trade_armed.write() {
+                    armed.insert(player_uuid, (entity_id, Instant::now()));
+                }
+                if via_chest_menu {
+                    host.close_menu(player_uuid);
+                } else {
+                    let close = ServerToClient::InteractFeedback {
+                        entity_id,
+                        can_trade: true,
+                        spouse_name: data.spouse_name.clone(),
+                        villager: data.clone(),
+                        player_hearts: data.hearts_for(&viewer),
+                        relationship: data.relationship_for(&viewer),
+                        held_item: held_item_id,
+                        speech: None,
+                        hearts_delta: 0,
+                        success: true,
+                        analysis: None,
+                        close_screen: true,
+                    };
+                    if let Ok(bytes) = encode_message(&close) {
+                        let _ = host.net_send_to_player(player_uuid, CHANNEL_S2C, &bytes);
+                    }
+                }
+                host.tell(
+                    player_uuid,
+                    Text::literal(format!(
+                        "[MCA] Comercio listo con {} ({}): haz clic derecho ahora para abrir sus ofertas.",
+                        data.name,
+                        data.profession_label_es()
+                    )),
+                );
+            }
+            "gift" => {
+                let seed = self.next_seed(player_uuid as u64 ^ (entity_id as u64));
+                let ctx = EvalContext {
+                    player_uuid_hex: &viewer,
+                    player_name: &player_name,
+                    held_item: held_item_id.as_deref(),
+                    emeralds_count: 0,
+                    day_time: 6000,
+                };
+                let outcome = {
+                    let Ok(cat) = self.catalog.read() else {
+                        return;
+                    };
+                    give_gift(&mut data, &ctx, &cat, seed)
+                };
+
+                let mut remaining_held = held_item_id.clone();
+                if let Some(ref item_to_consume) = outcome.consume_item
+                    && !is_creative
+                {
+                    let _ = host.run_command(&format!("clear {player_name} {item_to_consume} 1"));
+                    if let Ok(mut map) = self.active_interactions.write()
+                        && let Some(session) = map.get_mut(&player_uuid)
+                        && let Some((ref id, ref mut count)) = session.held_item
+                        && id == item_to_consume
+                    {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            session.held_item = None;
+                            remaining_held = None;
+                        }
+                    }
+                }
+
+                let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                let hearts = data.hearts_for(&viewer);
+                let relationship = data.relationship_for(&viewer);
+
+                self.emit_reaction_fx(
+                    host,
+                    player_uuid,
+                    villager_pos,
+                    outcome.positive_fx,
+                    outcome.negative_fx,
+                    outcome.hearts_delta,
+                    outcome.married_now,
+                    outcome.engaged_now,
+                );
+
+                if outcome.married_now {
+                    let announcement = format!(
+                        "[MCA] ♥ ¡{} y {} se han casado! ¡Felicidades!",
+                        player_name, data.name
+                    );
+                    for p in host.server_players() {
+                        host.tell(p.uuid, Text::literal(announcement.clone()));
+                    }
+                }
+
+                let delta_str = if outcome.hearts_delta > 0 {
+                    format!(" (+{}♥)", outcome.hearts_delta)
+                } else if outcome.hearts_delta < 0 {
+                    format!(" ({}♥)", outcome.hearts_delta)
+                } else {
+                    String::new()
+                };
+                host.tell(
+                    player_uuid,
+                    Text::literal(format!("<{}> {}{}", data.name, outcome.speech, delta_str)),
+                );
+
+                if via_chest_menu {
+                    let items =
+                        build_starling_chest_items(&data, hearts, &viewer, remaining_held.as_deref());
+                    host.set_menu_items(player_uuid, items);
+                } else {
+                    let msg = ServerToClient::InteractFeedback {
+                        entity_id,
+                        can_trade: data.can_trade(),
+                        spouse_name: data.spouse_name.clone(),
+                        villager: data,
+                        player_hearts: hearts,
+                        relationship,
+                        held_item: remaining_held,
+                        speech: Some(outcome.speech),
+                        hearts_delta: outcome.hearts_delta,
+                        success: outcome.accepted,
+                        analysis: outcome.analysis,
+                        close_screen: false,
+                    };
+                    if let Ok(bytes) = encode_message(&msg) {
+                        let _ = host.net_send_to_player(player_uuid, CHANNEL_S2C, &bytes);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -530,6 +722,9 @@ impl Hooks for McaMod {
         event
             .listeners
             .push(NativeReloadListener::json(LISTENER_DIALOGUES, "dialogues"));
+        event
+            .listeners
+            .push(NativeReloadListener::json(LISTENER_LANG, "mca_lang"));
     }
 
     fn server_reload_listener_apply(
@@ -546,21 +741,20 @@ impl Hooks for McaMod {
             LISTENER_HAIR => cat.load_hair_layers(event.files),
             LISTENER_GIFTS => cat.load_gifts(event.files),
             LISTENER_DIALOGUES => cat.load_dialogues(event.files),
+            LISTENER_LANG => cat.load_lang(event.files),
             _ => {}
         }
     }
 
     fn player_logged_in(&self, host: &mut dyn Host, event: &mut PlayerLoggedInEvent<'_>) {
-        // Handshake silencioso para detectar si el cliente corre el mod nativo PC.
         let hello = ServerToClient::Hello {
             protocol: PROTOCOL_VERSION,
         };
         if let Ok(bytes) = encode_message(&hello) {
             let _ = host.net_send_to_player(event.player, CHANNEL_S2C, &bytes);
         }
-
         let msg = format!(
-            "[MCA] Bienvenido, {}! Horizon MCA v{} (proto {}) activo. Haz clic derecho en cualquier aldeano para interactuar.",
+            "[MCA] Bienvenido, {}! Horizon MCA v{} (proto {}) activo. Clic derecho en un aldeano para interactuar.",
             event.name, MOD_VERSION, PROTOCOL_VERSION
         );
         host.tell(event.player, Text::literal(msg));
@@ -574,6 +768,9 @@ impl Hooks for McaMod {
             map.remove(&event.player);
         }
         if let Ok(mut map) = self.last_interacted.write() {
+            map.remove(&event.player);
+        }
+        if let Ok(mut map) = self.trade_armed.write() {
             map.remove(&event.player);
         }
     }
@@ -656,13 +853,6 @@ impl Hooks for McaMod {
         if !is_mca_villager_kind(event.kind) {
             return Flow::Continue;
         }
-        // Sostener una esmeralda permite acceder al comercio vanilla sin bloqueo.
-        if event
-            .stack
-            .is_some_and(|s| s.item.as_ref() == "minecraft:emerald")
-        {
-            return Flow::Continue;
-        }
 
         let Ok(entity_id) = u32::try_from(event.entity) else {
             return Flow::Continue;
@@ -675,6 +865,45 @@ impl Hooks for McaMod {
         else {
             return Flow::Continue;
         };
+
+        // 1. Si el jugador pulsó "Comerciar" en InteractScreen hace < 10s, dejar pasar el clic
+        //    para que Horizon abra la pantalla nativa de ofertas vanilla (`interact_trader`).
+        let trade_armed_hit = self
+            .trade_armed
+            .write()
+            .ok()
+            .and_then(|mut map| {
+                if let Some((eid, ts)) = map.get(&player.uuid).copied()
+                    && eid == entity_id
+                    && ts.elapsed() <= Duration::from_secs(10)
+                {
+                    map.remove(&player.uuid);
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(false);
+
+        let holding_emerald = event
+            .stack
+            .is_some_and(|s| s.item.as_ref() == "minecraft:emerald");
+
+        if (trade_armed_hit || holding_emerald) && event.kind == "minecraft:villager" {
+            if data.can_trade() {
+                return Flow::Continue;
+            }
+            if holding_emerald {
+                host.tell(
+                    player.uuid,
+                    Text::literal(format!(
+                        "[MCA] {} todavía no tiene profesión (coloca una mesa de trabajo cerca o usa /mca spawn female librarian).",
+                        data.name
+                    )),
+                );
+                return Flow::Cancel;
+            }
+        }
 
         if let Ok(mut map) = self.last_interacted.write() {
             map.insert(player.uuid, entity_id);
@@ -691,8 +920,9 @@ impl Hooks for McaMod {
         let held_id = held_item.as_ref().map(|(id, _)| id.clone());
 
         let viewer = uuid_hex(player.uuid);
-        let mem = data.memories.get(&viewer).cloned().unwrap_or_default();
-        let greeting = greeting_for(&data, &player.name, &viewer);
+        let hearts = data.hearts_for(&viewer);
+        let relationship = data.relationship_for(&viewer);
+        let can_trade = event.kind == "minecraft:villager" && data.can_trade();
 
         let is_native = self
             .native_clients
@@ -715,26 +945,25 @@ impl Hooks for McaMod {
             }
             let open = ServerToClient::OpenInteract {
                 entity_id,
+                spouse_name: data.spouse_name.clone(),
                 villager: data,
-                player_hearts: mem.hearts,
-                engaged: mem.engaged,
-                married: mem.married,
+                player_hearts: hearts,
+                relationship,
+                can_trade,
                 held_item: held_id,
-                greeting,
             };
             if let Ok(bytes) = encode_message(&open) {
                 let _ = host.net_send_to_player(player.uuid, CHANNEL_S2C, &bytes);
             }
         } else {
-            // Respaldo universal para Starling (Android) y clientes sin mod nativo: menú cofre 3 filas
-            let title = format!("MCA: {} ({} corazones)", data.name, mem.hearts);
-            let items = build_starling_chest_items(
-                &data,
-                mem.hearts,
-                mem.engaged,
-                mem.married,
-                held_id.as_deref(),
+            // Respaldo universal para Starling (Android) y clientes sin mod nativo
+            let title = format!(
+                "MCA: {} ({}, {}♥)",
+                data.name,
+                data.profession_label_es(),
+                hearts
             );
+            let items = build_starling_chest_items(&data, hearts, &viewer, held_id.as_deref());
             let window_id = host.open_menu(player.uuid, 3, Text::literal(title), items);
             if let Ok(mut map) = self.active_interactions.write() {
                 map.insert(
@@ -748,10 +977,6 @@ impl Hooks for McaMod {
                     },
                 );
             }
-            host.tell(
-                player.uuid,
-                Text::literal(format!("[{}] {}", data.name, greeting)),
-            );
         }
 
         Flow::Cancel
@@ -777,8 +1002,30 @@ impl Hooks for McaMod {
             host.close_menu(event.uuid);
             return;
         }
-        if let Some(&(_, action)) = CHEST_ACTION_SLOTS.iter().find(|&&(s, _)| s == slot) {
-            self.execute_social_action(host, event.uuid, session.entity_id, action, true);
+        if let Some(&(_, action)) = STARLING_CHEST_ACTIONS.iter().find(|&&(s, _)| s == slot) {
+            match action {
+                StarlingSlotAction::MainAnswer(ans_id, _, _) => {
+                    self.handle_dialogue_step(
+                        host,
+                        event.uuid,
+                        session.entity_id,
+                        Some(("main", ans_id)),
+                        true,
+                    );
+                }
+                StarlingSlotAction::Gift => {
+                    self.handle_villager_command(host, event.uuid, session.entity_id, "gift", true);
+                }
+                StarlingSlotAction::Trade => {
+                    self.handle_villager_command(
+                        host,
+                        event.uuid,
+                        session.entity_id,
+                        "trade",
+                        true,
+                    );
+                }
+            }
         }
     }
 
@@ -793,6 +1040,15 @@ impl Hooks for McaMod {
     }
 
     fn frame(&self, host: &mut dyn Host, _event: &mut FrameEvent) {
+        // Subir `mca:textures/gui.png` al slot `MOD_IMAGE_SPRITE` una sola vez cuando se abre la UI.
+        if !self.gui_atlas_uploaded.load(Ordering::Relaxed)
+            && host.mod_screen() == Some(MOD_SCREEN_ID)
+            && let Some(tex) = host.client_texture("mca:textures/gui.png")
+            && host.mod_image(tex.width, tex.height, &tex.rgba)
+        {
+            self.gui_atlas_uploaded.store(true, Ordering::Relaxed);
+        }
+
         let actions: Vec<PendingClientAction> = {
             let Ok(mut q) = self.pending_client.lock() else {
                 return;
@@ -805,9 +1061,7 @@ impl Hooks for McaMod {
             match action {
                 PendingClientAction::OpenScreen => {
                     if host.mod_screen() != Some(MOD_SCREEN_ID) {
-                        if !host.mod_screen_open(MOD_SCREEN_ID) {
-                    self.queue_client_action(PendingClientAction::OpenScreen);
-                }
+                        let _ = host.mod_screen_open(MOD_SCREEN_ID);
                     }
                     opened_this_frame = true;
                 }
@@ -833,7 +1087,6 @@ impl Hooks for McaMod {
             }
         }
 
-        // Si el usuario cerró la pantalla con Escape, limpiar estado cliente y avisar al servidor.
         if !opened_this_frame && host.mod_screen() != Some(MOD_SCREEN_ID) {
             let stale_entity = self
                 .client_ui
@@ -857,7 +1110,8 @@ impl Hooks for McaMod {
             return;
         };
         if let Some(state) = guard.as_ref() {
-            ui::render_interact_screen(host, event.batch, event.screen, state);
+            let has_atlas = self.gui_atlas_uploaded.load(Ordering::Relaxed);
+            ui::render_interact_screen(host, event.batch, event.screen, state, has_atlas);
         }
     }
 
@@ -891,9 +1145,16 @@ impl Hooks for McaMod {
         if event.screen.id != "mod" || host.mod_screen() != Some(MOD_SCREEN_ID) {
             return Flow::Continue;
         }
-        if event.key.eq_ignore_ascii_case("E") || event.key.eq_ignore_ascii_case("Escape") {
-            self.queue_client_action(PendingClientAction::CloseScreen);
-            return Flow::Cancel;
+        let action = {
+            let Ok(mut guard) = self.client_ui.write() else {
+                return Flow::Cancel;
+            };
+            guard
+                .as_mut()
+                .and_then(|state| ui::handle_key(state, event.key, event.repeat))
+        };
+        if let Some(act) = action {
+            self.queue_client_action(act);
         }
         Flow::Cancel
     }
@@ -907,6 +1168,9 @@ impl Hooks for McaMod {
         event
             .commands
             .push(NativeCommand::new("mca spawn <gender:word>"));
+        event.commands.push(NativeCommand::new(
+            "mca spawn <gender:word> <profession:word>",
+        ));
         event.commands.push(NativeCommand::new("mca inspect"));
         event
             .commands
@@ -929,7 +1193,7 @@ impl Hooks for McaMod {
                 host.tell(
                     player_id,
                     Text::literal(format!(
-                        "[MCA] Horizon MCA v{} (protocolo {}, Minecraft 26.3).",
+                        "[MCA] Horizon MCA v{} (protocolo {}, motor 1:1 MCA Reborn 8.2.3+26.3).",
                         MOD_VERSION, PROTOCOL_VERSION
                     )),
                 );
@@ -969,35 +1233,47 @@ impl Hooks for McaMod {
                 host.tell(
                     player_id,
                     Text::literal(format!(
-                        "[MCA] Catálogo cargado — Nombres: {}H/{}M | Ropa: {}H/{}M | Pelo: {} | Regalos: {} | Diálogos: {}",
+                        "[MCA] Catálogo — Nombres: {}H/{}M | Ropa: {}H/{}M | Pelo: {} | Regalos: {} | Diálogos: {} | Traducciones ES: {}",
                         st.male_names,
                         st.female_names,
                         st.male_clothing,
                         st.female_clothing,
                         st.hair_textures,
                         st.gift_rules,
-                        st.dialogues
+                        st.dialogues,
+                        st.lang_keys
                     )),
                 );
             }
-            McaCommand::Spawn(opt_gender) => {
+            McaCommand::Spawn { gender, profession } => {
                 let seed = self.next_seed(player_id as u64);
-                let gender = opt_gender.unwrap_or_else(|| {
+                let gender = gender.unwrap_or_else(|| {
                     if (seed & 1) == 0 {
                         Gender::Male
                     } else {
                         Gender::Female
                     }
                 });
+                let prof = profession.unwrap_or_else(|| "minecraft:none".to_owned());
                 let data = {
                     let Ok(cat) = self.catalog.read() else {
                         return Flow::Cancel;
                     };
-                    VillagerData::generate(seed, gender, "minecraft:none", &cat)
+                    VillagerData::generate(seed, gender, &prof, &cat)
                 };
+
+                // Usamos `minecraft:villager` con `VillagerData` real para conservar IA de aldeano,
+                // mesas de trabajo, niveles, restock y comercio vanilla nativo en Horizon 26.3.
+                let vdata_nbt: Compound = [
+                    ("profession".into(), Tag::String(data.profession.as_str().into())),
+                    ("type".into(), Tag::String("minecraft:plains".into())),
+                    ("level".into(), Tag::Int(1)),
+                ]
+                .into();
                 let nbt: Compound = [
                     ("CustomName".into(), Tag::String(data.name.as_str().into())),
                     ("CustomNameVisible".into(), Tag::Byte(1)),
+                    ("VillagerData".into(), Tag::Compound(vdata_nbt)),
                 ]
                 .into();
 
@@ -1006,7 +1282,7 @@ impl Hooks for McaMod {
                     event.player.position[1],
                     event.player.position[2],
                 ];
-                match host.summon(&event.player.dimension, gender.entity_kind(), pos, nbt) {
+                match host.summon(&event.player.dimension, "minecraft:villager", pos, nbt) {
                     Some(entity_id) => {
                         let _ = VILLAGER_DATA.set(host, Holder::Entity(entity_id), data.clone());
                         if let Ok(mut map) = self.last_interacted.write() {
@@ -1015,9 +1291,10 @@ impl Hooks for McaMod {
                         host.tell(
                             player_id,
                             Text::literal(format!(
-                                "[MCA] Aldeano generado (id #{entity_id}): {} ({}, {}, ánimo {}).",
+                                "[MCA] Aldeano generado (id #{entity_id}): {} ({}, {}, {}, ánimo {}).",
                                 data.name,
                                 data.gender.label_es(),
+                                data.profession_label_es(),
                                 data.personality.label_es(),
                                 data.mood.label_es()
                             )),
@@ -1108,7 +1385,7 @@ impl Hooks for McaMod {
                 host.tell(
                     player_id,
                     Text::literal(
-                        "[MCA] Comandos: /mca version | /mca ping | /mca stats | /mca spawn [male|female] | /mca inspect | /mca set-hearts <n>",
+                        "[MCA] Comandos: /mca version | /mca ping | /mca stats | /mca spawn [male|female] [profesion] | /mca inspect | /mca set-hearts <n>",
                     ),
                 );
             }
@@ -1160,41 +1437,48 @@ impl Hooks for McaMod {
                 entity_id,
                 villager,
                 player_hearts,
-                engaged,
-                married,
+                relationship,
+                spouse_name,
+                can_trade,
                 held_item,
-                greeting,
             } => {
                 if let Ok(mut cache) = self.client_villagers.write() {
                     cache.insert(entity_id, villager.clone());
                 }
+                let prev_analysis = self
+                    .client_ui
+                    .read()
+                    .ok()
+                    .and_then(|u| u.as_ref().and_then(|s| s.last_analysis.clone()));
                 if let Ok(mut ui_guard) = self.client_ui.write() {
                     *ui_guard = Some(InteractUiState {
                         entity_id,
                         villager,
                         player_hearts,
-                        engaged,
-                        married,
+                        relationship,
+                        spouse_name,
+                        can_trade,
                         held_item,
-                        speech: greeting,
+                        page: ScreenPage::Main,
+                        in_gift_mode: false,
+                        dialogue: None,
+                        last_speech: None,
                         last_delta: None,
-                        awaiting_reply: false,
+                        last_analysis: prev_analysis,
                     });
                 }
                 if !host.mod_screen_open(MOD_SCREEN_ID) {
                     self.queue_client_action(PendingClientAction::OpenScreen);
                 }
             }
-            ServerToClient::InteractResult {
+            ServerToClient::DialoguePrompt {
                 entity_id,
                 villager,
                 player_hearts,
-                engaged,
-                married,
-                held_item,
-                speech,
+                relationship,
+                prompt,
+                analysis,
                 hearts_delta,
-                success,
             } => {
                 if let Ok(mut cache) = self.client_villagers.write() {
                     cache.insert(entity_id, villager.clone());
@@ -1205,12 +1489,64 @@ impl Hooks for McaMod {
                 {
                     state.villager = villager;
                     state.player_hearts = player_hearts;
-                    state.engaged = engaged;
-                    state.married = married;
+                    state.relationship = relationship;
+                    state.page = ScreenPage::Dialogue;
+                    state.dialogue = Some(prompt);
+                    if analysis.is_some() {
+                        state.last_analysis = analysis;
+                    }
+                    if hearts_delta != 0 {
+                        state.last_delta = Some((hearts_delta, hearts_delta > 0));
+                    }
+                }
+            }
+            ServerToClient::InteractFeedback {
+                entity_id,
+                villager,
+                player_hearts,
+                relationship,
+                spouse_name,
+                can_trade,
+                held_item,
+                speech,
+                hearts_delta,
+                success,
+                analysis,
+                close_screen,
+            } => {
+                if let Ok(mut cache) = self.client_villagers.write() {
+                    cache.insert(entity_id, villager.clone());
+                }
+                if close_screen {
+                    if let Ok(mut ui_guard) = self.client_ui.write() {
+                        *ui_guard = None;
+                    }
+                    host.mod_screen_close(MOD_SCREEN_ID);
+                    return;
+                }
+                if let Ok(mut ui_guard) = self.client_ui.write()
+                    && let Some(state) = ui_guard.as_mut()
+                    && state.entity_id == entity_id
+                {
+                    state.villager = villager;
+                    state.player_hearts = player_hearts;
+                    state.relationship = relationship;
+                    state.spouse_name = spouse_name;
+                    state.can_trade = can_trade;
                     state.held_item = held_item;
-                    state.speech = speech;
-                    state.last_delta = Some((hearts_delta, success));
-                    state.awaiting_reply = false;
+                    state.dialogue = None;
+                    if state.page == ScreenPage::Dialogue {
+                        state.page = ScreenPage::Main;
+                    }
+                    if let Some(sp) = speech {
+                        state.last_speech = Some(sp);
+                    }
+                    if hearts_delta != 0 || !success {
+                        state.last_delta = Some((hearts_delta, success));
+                    }
+                    if analysis.is_some() {
+                        state.last_analysis = analysis;
+                    }
                 }
             }
         }
@@ -1241,8 +1577,24 @@ impl Hooks for McaMod {
                     )),
                 );
             }
-            ClientToServer::PerformSocial { entity_id, action } => {
-                self.execute_social_action(host, event.player, entity_id, action, false);
+            ClientToServer::DialogueInit { entity_id } => {
+                self.handle_dialogue_step(host, event.player, entity_id, None, false);
+            }
+            ClientToServer::DialogueAnswer {
+                entity_id,
+                question_id,
+                answer_id,
+            } => {
+                self.handle_dialogue_step(
+                    host,
+                    event.player,
+                    entity_id,
+                    Some((&question_id, &answer_id)),
+                    false,
+                );
+            }
+            ClientToServer::VillagerCommand { entity_id, command } => {
+                self.handle_villager_command(host, event.player, entity_id, &command, false);
             }
             ClientToServer::CloseInteract { entity_id } => {
                 if let Ok(mut map) = self.active_interactions.write()
