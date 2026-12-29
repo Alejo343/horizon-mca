@@ -9,6 +9,7 @@ pub mod eye_genetics;
 pub mod family;
 pub mod interaction;
 pub mod palette;
+pub mod village;
 pub mod villager;
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::chores::Chore;
 use crate::family::{FamilyTreeSummary, MoveState};
 use crate::interaction::{Analysis, DialoguePromptData};
+use crate::village::BlueprintSummary;
 use crate::villager::{Gender, RelationshipState, VillagerData};
 
 /// Identificador del mod y namespace en Horizon.
@@ -23,7 +25,7 @@ pub const MOD_ID: &str = "mca";
 /// Versión actual del port.
 pub const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Versión de protocolo de red interna de MCA sobre `horizon:mod_net`.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Canal Cliente -> Servidor sobre `horizon:mod_net`.
 pub const CHANNEL_C2S: &str = "mca:c2s";
@@ -107,6 +109,11 @@ pub enum ServerToClient {
         villager: VillagerData,
         mode: String,
     },
+    /// Abre o actualiza la pantalla nativa `BlueprintScreen` (`mca:blueprint`) con datos de aldea.
+    BlueprintView {
+        summary: BlueprintSummary,
+        notice: Option<String>,
+    },
 }
 
 /// Mensajes enviados del cliente al servidor sobre `mca:c2s`.
@@ -139,6 +146,8 @@ pub enum ClientToServer {
     },
     /// Solicita el árbol genealógico del aldeano (`GetFamilyTreeRequest`).
     RequestFamilyTree { entity_id: u32 },
+    /// Acción desde `BlueprintScreen` (`"scan"`, `"tax_down"`, `"tax_up"`, `"collect"`).
+    BlueprintAction { action: String },
     /// Notificación de cierre de `InteractScreen` (`InteractionCloseRequest`).
     CloseInteract { entity_id: u32 },
 }
@@ -202,6 +211,11 @@ pub enum McaCommand {
     Chore(Chore),
     Guard,
     Inventory,
+    VillageInfo,
+    VillageScan,
+    VillageRename(String),
+    VillageTax(u8),
+    VillageCollect,
     Help,
 }
 
@@ -262,6 +276,27 @@ pub fn parse_command(raw: &str) -> Option<McaCommand> {
         }
         Some("guard") | Some("guardia") => Some(McaCommand::Guard),
         Some("inv") | Some("inventory") | Some("inventario") => Some(McaCommand::Inventory),
+        Some("village") | Some("aldea") => match parts.next() {
+            Some("scan") | Some("escanear") => Some(McaCommand::VillageScan),
+            Some("rename") | Some("renombrar") => {
+                let name = parts.collect::<Vec<_>>().join(" ");
+                if name.trim().is_empty() {
+                    Some(McaCommand::VillageInfo)
+                } else {
+                    Some(McaCommand::VillageRename(name))
+                }
+            }
+            Some("tax") | Some("impuestos") => {
+                let pct = parts
+                    .next()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(0)
+                    .min(100);
+                Some(McaCommand::VillageTax(pct))
+            }
+            Some("collect") | Some("cobrar") => Some(McaCommand::VillageCollect),
+            _ => Some(McaCommand::VillageInfo),
+        },
         Some("help") | None => Some(McaCommand::Help),
         Some(_) => Some(McaCommand::Help),
     }

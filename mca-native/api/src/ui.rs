@@ -13,6 +13,7 @@ use mca_core::ClientToServer;
 use mca_core::chores::Chore;
 use mca_core::family::{FamilyTreeSummary, MoveState};
 use mca_core::interaction::{Analysis, DialoguePromptData};
+use mca_core::village::{BlueprintSummary, Rank};
 use mca_core::villager::{AgeStage, RelationshipState, VillagerData};
 
 /// Identificador propietario de la pantalla modal en Horizon (`host.mod_screen_open`).
@@ -36,9 +37,10 @@ pub enum ScreenPage {
     Editor,
     Dialogue,
     FamilyTree,
+    Blueprint,
 }
 
-/// Estado en cliente de `InteractScreen`.
+/// Estado en cliente de `InteractScreen` y `BlueprintScreen`.
 #[derive(Clone, Debug)]
 pub struct InteractUiState {
     pub entity_id: u32,
@@ -57,6 +59,8 @@ pub struct InteractUiState {
     pub in_gift_mode: bool,
     pub dialogue: Option<DialoguePromptData>,
     pub family_tree: Option<FamilyTreeSummary>,
+    pub blueprint: Option<BlueprintSummary>,
+    pub blueprint_tab: u8,
     pub last_speech: Option<String>,
     pub last_delta: Option<(i32, bool)>,
     pub last_analysis: Option<Analysis>,
@@ -316,6 +320,50 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                 active: true,
             });
         }
+        ScreenPage::Blueprint => {
+            let cx = rx + rw * 0.5;
+            let cy = ry + _rh * 0.5;
+            let panel_w = 276.0;
+            let panel_h = 184.0;
+            let bx = (cx - panel_w * 0.5).floor();
+            let by = (cy - panel_h * 0.5).floor();
+
+            let tabs = [
+                ("bp.tab.0", "Resumen"),
+                ("bp.tab.1", "Edificios"),
+                ("bp.tab.2", "Rangos"),
+                ("bp.tab.3", "Residentes"),
+            ];
+            let tab_w = 66.0;
+            for (i, &(id, label)) in tabs.iter().enumerate() {
+                out.push(McaButtonRect {
+                    id,
+                    label,
+                    rect: [bx + 6.0 + (i as f32) * (tab_w + 2.0), by + 22.0, tab_w, 18.0],
+                    active: state.blueprint_tab != i as u8,
+                });
+            }
+
+            let can_tax = state
+                .blueprint
+                .as_ref()
+                .is_some_and(|b| b.rank.is_at_least(Rank::Merchant));
+            let actions = [
+                ("bp.scan", "Escanear aqui", true),
+                ("bp.tax_down", "Impuesto -10%", can_tax),
+                ("bp.tax_up", "Impuesto +10%", can_tax),
+                ("bp.collect", "Cobrar", true),
+                ("close", "Cerrar", true),
+            ];
+            for (i, &(id, label, active)) in actions.iter().enumerate() {
+                out.push(McaButtonRect {
+                    id,
+                    label,
+                    rect: [right_x, top_y + (i as f32) * 22.0, bw, 20.0],
+                    active,
+                });
+            }
+        }
     }
     out
 }
@@ -452,6 +500,135 @@ pub fn render_interact_screen(
 ) {
     let [rx, ry, rw, rh] = screen.rect;
     let mouse = screen.mouse;
+
+    // Modo independiente `BlueprintScreen` (`mca:blueprint`)
+    if state.page == ScreenPage::Blueprint {
+        let cx = rx + rw * 0.5;
+        let cy = ry + rh * 0.5;
+        let panel_w = 276.0;
+        let panel_h = 184.0;
+        let bx = (cx - panel_w * 0.5).floor();
+        let by = (cy - panel_h * 0.5).floor();
+
+        host.fill(batch, [bx, by, panel_w, panel_h], 0xDD0E_121A);
+        host.fill(batch, [bx, by, panel_w, 1.0], 0xCC78_92C4);
+        host.fill(batch, [bx, by + panel_h - 1.0, panel_w, 1.0], 0xCC78_92C4);
+        host.fill(batch, [bx, by, 1.0, panel_h], 0xCC78_92C4);
+        host.fill(batch, [bx + panel_w - 1.0, by, 1.0, panel_h], 0xCC78_92C4);
+
+        let buttons = build_buttons(screen.rect, state);
+        for btn in &buttons {
+            draw_vanilla_button(host, batch, btn, mouse);
+        }
+
+        if let Some(ref bp) = state.blueprint {
+            let title = format!("Plano de Aldea: {}", bp.village_name);
+            let tw = host.text_width(&title);
+            host.text(batch, &title, [cx - tw * 0.5, by + 7.0], 0xFFD966, true);
+            let body_y = by + 48.0;
+
+            match state.blueprint_tab {
+                0 => {
+                    let rows = [
+                        (
+                            format!("Tu rango: {}  |  Reputacion: {}", bp.rank.label_es(), bp.reputation),
+                            0x9EE8A8,
+                        ),
+                        (
+                            format!(
+                                "Poblacion: {} / {} camas  |  Edificios: {}",
+                                bp.population,
+                                bp.max_population,
+                                bp.buildings.len()
+                            ),
+                            0xFFFFFF,
+                        ),
+                        (
+                            format!(
+                                "Centro: ({}, {}, {})",
+                                bp.center[0], bp.center[1], bp.center[2]
+                            ),
+                            0xC8D4F0,
+                        ),
+                        (
+                            format!(
+                                "Impuestos: {}%  |  Pendientes: {} esmeraldas",
+                                bp.tax_percent, bp.pending_tax_emeralds
+                            ),
+                            0xFFE082,
+                        ),
+                        (
+                            format!(
+                                "Almacen: {}  |  Biblioteca (x1.5): {}",
+                                if bp.has_storage { "SI" } else { "NO" },
+                                if bp.has_library { "SI" } else { "NO" }
+                            ),
+                            0xB8C4DC,
+                        ),
+                    ];
+                    for (idx, (line, col)) in rows.iter().enumerate() {
+                        host.text(batch, line, [bx + 12.0, body_y + (idx as f32) * 16.0], *col, true);
+                    }
+                    let tip = "Construye casas/talleres y pulsa 'Escanear aqui' para registrarlos";
+                    host.text(batch, tip, [bx + 10.0, by + panel_h - 26.0], 0x90A0B8, false);
+                }
+                1 => {
+                    if bp.buildings.is_empty() {
+                        host.text(
+                            batch,
+                            "Ningun edificio escaneado aun. Pulsa 'Escanear aqui'.",
+                            [bx + 12.0, body_y + 8.0],
+                            0xC8D4F0,
+                            true,
+                        );
+                    } else {
+                        for (idx, (label, pos, beds, color)) in bp.buildings.iter().take(9).enumerate() {
+                            let y = body_y + (idx as f32) * 13.0;
+                            host.fill(batch, [bx + 12.0, y + 1.0, 7.0, 7.0], 0xFF00_0000 | *color);
+                            let line = if *beds > 0 {
+                                format!("{label} ({}, {}, {}) - {beds} camas", pos[0], pos[1], pos[2])
+                            } else {
+                                format!("{label} ({}, {}, {})", pos[0], pos[1], pos[2])
+                            };
+                            host.text(batch, &line, [bx + 23.0, y], 0xFFFFFF, true);
+                        }
+                    }
+                }
+                2 => {
+                    for (idx, (r_lbl, t_lbl, done)) in bp.tasks.iter().take(9).enumerate() {
+                        let y = body_y + (idx as f32) * 13.0;
+                        let mark = if *done { "[OK]" } else { "[ ]" };
+                        let col = if *done { 0x7FE889 } else { 0xD8DCE6 };
+                        let line = format!("{mark} {r_lbl}: {t_lbl}");
+                        host.text(batch, &line, [bx + 12.0, y], col, true);
+                    }
+                }
+                _ => {
+                    if bp.residents.is_empty() {
+                        host.text(
+                            batch,
+                            "Aun no hay residentes registrados en esta aldea.",
+                            [bx + 12.0, body_y + 8.0],
+                            0xC8D4F0,
+                            true,
+                        );
+                    } else {
+                        for (idx, (name, prof)) in bp.residents.iter().take(9).enumerate() {
+                            let y = body_y + (idx as f32) * 13.0;
+                            let line = format!("- {name} ({prof})");
+                            host.text(batch, &line, [bx + 12.0, y], 0xFFFFFF, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref notice) = state.last_speech {
+            let nw = host.text_width(notice);
+            host.text(batch, notice, [cx - nw * 0.5, by + panel_h - 14.0], 0x9EE8A8, true);
+        }
+        return;
+    }
 
     // 1. Esquina superior izquierda: popups de información del aldeano
     let top_label = if state.in_gift_mode {
@@ -840,6 +1017,28 @@ pub fn handle_click(
                     return Some(PendingClientAction::Send(ClientToServer::VillagerCommand {
                         entity_id: state.entity_id,
                         command: btn.id.to_owned(),
+                    }));
+                }
+                "bp.tab.0" => {
+                    state.blueprint_tab = 0;
+                    return None;
+                }
+                "bp.tab.1" => {
+                    state.blueprint_tab = 1;
+                    return None;
+                }
+                "bp.tab.2" => {
+                    state.blueprint_tab = 2;
+                    return None;
+                }
+                "bp.tab.3" => {
+                    state.blueprint_tab = 3;
+                    return None;
+                }
+                "bp.scan" | "bp.tax_down" | "bp.tax_up" | "bp.collect" => {
+                    let act = btn.id.strip_prefix("bp.").unwrap_or("scan");
+                    return Some(PendingClientAction::Send(ClientToServer::BlueprintAction {
+                        action: act.to_owned(),
                     }));
                 }
                 "close" => {

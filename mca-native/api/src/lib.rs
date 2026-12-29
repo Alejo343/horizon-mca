@@ -15,7 +15,7 @@
 mod renderer;
 mod ui;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -44,6 +44,10 @@ use mca_core::interaction::{
     DialoguePromptData, EvalContext, STARLING_CHEST_ACTIONS, StarlingSlotAction, give_gift,
     select_dialogue_answer, start_dialogue,
 };
+use mca_core::village::{
+    BlueprintSummary, Rank, TAX_SEASON_TICKS, VILLAGE_MERGE_RADIUS, Village, VillageManager,
+    VillageResident, build_blueprint_summary, building_label_es, classify_building,
+};
 use mca_core::villager::{
     AgeStage, Gender, RelationshipState, Trait, VillagerData, normalize_profession,
 };
@@ -60,6 +64,8 @@ const LISTENER_HAIR: &str = "mca:hair_layers";
 const LISTENER_GIFTS: &str = "mca:gifts";
 const LISTENER_DIALOGUES: &str = "mca:dialogues";
 const LISTENER_LANG: &str = "mca:lang";
+const LISTENER_BUILDINGS: &str = "mca:building_types";
+const LISTENER_TASKS: &str = "mca:tasks";
 
 const CHEST_INFO_SLOT: usize = 4;
 const CHEST_BACK_SLOT: usize = 18;
@@ -130,6 +136,27 @@ pub static PLAYER_FAMILY: AttachmentType<PlayerFamilyData> = AttachmentType {
     sync: false,
 };
 
+/// Gestor persistente de aldeas, edificios, reputación e impuestos (`Holder::Level`).
+pub static VILLAGE_MANAGER: AttachmentType<VillageManager> = AttachmentType {
+    namespace: "mca",
+    name: "village_manager",
+    default: VillageManager::default,
+    codec: Some(AttachmentCodec {
+        encode: |v| {
+            let json = serde_json::to_string(v).map_err(|_| AttachmentError::Encode)?;
+            Ok([("json".into(), Tag::String(json.as_str().into()))].into())
+        },
+        decode: |data: &Compound| match data.get(&"json".into()) {
+            Some(Tag::String(s)) => {
+                serde_json::from_str(&s.to_string_lossy()).map_err(|_| AttachmentError::Decode)
+            }
+            _ => Err(AttachmentError::Decode),
+        },
+    }),
+    copy_on_death: false,
+    sync: false,
+};
+
 pub fn hooks() -> Box<dyn Hooks> {
     Box::new(McaMod::default())
 }
@@ -197,6 +224,10 @@ struct McaMod {
     pending_inv_opens: Mutex<Vec<PendingInventoryOpen>>,
     /// Sesiones activas de menú de inventario de aldeano (`player_uuid -> ActiveInventoryMenu`).
     active_inv_menus: RwLock<HashMap<u128, ActiveInventoryMenu>>,
+    /// Cola diferida 1 tick para abrir el menú cofre de Plano de Aldea en Starling (Android).
+    pending_bp_opens: Mutex<Vec<u128>>,
+    /// Ventana activa del menú cofre de Plano de Aldea en Starling (`player_uuid -> window_id`).
+    active_bp_menus: RwLock<HashMap<u128, i32>>,
     /// Ventana temporal para abrir el comercio vanilla al pulsar `Comerciar`.
     trade_armed: RwLock<HashMap<u128, (u32, Instant)>>,
     /// Aldeanos activos con `MoveState::Follow` (`entity_id -> target_player_uuid_hex`).
@@ -209,6 +240,8 @@ struct McaMod {
     guard_villagers: RwLock<HashSet<u32>>,
     /// Destinos activos de navegación A* real (`mob_navigate` / `mob_stop` / `mob_look_at`).
     active_nav_targets: RwLock<HashMap<u32, NavTarget>>,
+    /// Todos los aldeanos MCA actualmente cargados en el mundo (para sincronizar residentes de aldeas).
+    loaded_villagers: RwLock<HashSet<u32>>,
     /// Mobs vivos rastreados (`entity_id -> kind`) para caza (`Hunt`) y combate de guardias (`Guard`).
     tracked_mobs: RwLock<HashMap<u32, String>>,
     /// Caché cliente de aldeanos visibles para render humanoide 64x64.
@@ -578,6 +611,88 @@ fn save_player_family(host: &mut dyn Host, player_uuid: u128, data: PlayerFamily
     let _ = PLAYER_FAMILY.set(host, Holder::Player(player_uuid), data);
 }
 
+fn load_village_manager(host: &mut dyn Host) -> VillageManager {
+    VILLAGE_MANAGER
+        .get_existing(host, Holder::Level)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_village_manager(host: &mut dyn Host, vm: VillageManager) {
+    let _ = VILLAGE_MANAGER.set(host, Holder::Level, vm);
+}
+
+/// Construye el menú cofre de 3 filas del Plano de Aldea (`mca:blueprint`) para Starling (Android).
+fn build_starling_blueprint_items(bp: &BlueprintSummary) -> Vec<Option<ItemStack>> {
+    let mut slots: Vec<Option<ItemStack>> = vec![None; 27];
+    let info = format!(
+        "{} | Rango: {} | Rep: {} | Pob: {}/{} | Imp: {}%",
+        bp.village_name,
+        bp.rank.label_es(),
+        bp.reputation,
+        bp.population,
+        bp.max_population,
+        bp.tax_percent
+    );
+    slots[4] = Some(named_stack("mca:blueprint", &info));
+    slots[11] = Some(named_stack("minecraft:oak_door", "Escanear edificio aqui"));
+    slots[12] = Some(named_stack("minecraft:red_dye", "Bajar impuestos (-10%)"));
+    slots[13] = Some(named_stack("minecraft:lime_dye", "Subir impuestos (+10%)"));
+    slots[14] = Some(named_stack(
+        "minecraft:emerald",
+        &format!("Cobrar impuestos ({} esmeraldas)", bp.pending_tax_emeralds),
+    ));
+    slots[15] = Some(named_stack(
+        "mca:civil_registry",
+        "Ver edificios, rangos y residentes en chat",
+    ));
+    slots[CHEST_CLOSE_SLOT] = Some(named_stack("minecraft:barrier", "Cerrar plano"));
+    slots
+}
+
+/// Escanea el volumen `±7` XZ, `-1..=4` Y alrededor de `center` y clasifica el edificio
+/// según los 26 `building_types/*.json` oficiales (dividiendo camas entre 2 porque cada cama son 2 bloques).
+fn scan_building_around(
+    host: &dyn Host,
+    center: [i32; 3],
+    catalog: &McaCatalog,
+) -> Option<(mca_core::village::BuildingTypeDef, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut bed_blocks = 0usize;
+    for dy in -1..=4 {
+        for dx in -7..=7 {
+            for dz in -7..=7 {
+                let blk = host.block([center[0] + dx, center[1] + dy, center[2] + dz]);
+                if blk.is_empty()
+                    || blk == "minecraft:air"
+                    || blk == "minecraft:cave_air"
+                    || blk == "minecraft:dirt"
+                    || blk == "minecraft:grass_block"
+                    || blk == "minecraft:stone"
+                {
+                    continue;
+                }
+                if blk.ends_with("_bed") {
+                    bed_blocks += 1;
+                }
+                *counts.entry(blk).or_insert(0) += 1;
+            }
+        }
+    }
+    // Cada cama vanilla ocupa 2 bloques (cabecera y pies): normalizar a número real de camas
+    let real_beds = bed_blocks.div_ceil(2);
+    if real_beds > 0 {
+        for (k, v) in counts.iter_mut() {
+            if k.ends_with("_bed") {
+                *v = (*v).div_ceil(2);
+            }
+        }
+    }
+    let btype = classify_building(&counts, &catalog.building_types)?;
+    Some((btype, real_beds))
+}
+
 impl McaMod {
     fn next_seed(&self, mix: u64) -> u64 {
         let seq = self.next_nonce.fetch_add(1, Ordering::Relaxed) + 1;
@@ -592,6 +707,9 @@ impl McaMod {
     }
 
     fn sync_tracking_sets(&self, entity_id: u32, data: &VillagerData) {
+        if let Ok(mut loaded) = self.loaded_villagers.write() {
+            loaded.insert(entity_id);
+        }
         if let Ok(mut fol) = self.following_villagers.write() {
             if data.move_state == MoveState::Follow
                 && let Some(ref phex) = data.follow_player
@@ -650,6 +768,7 @@ impl McaMod {
                 let _ = VILLAGER_DATA.set(host, holder, existing.clone());
             }
             self.sync_tracking_sets(entity_id, &existing);
+            self.sync_villager_into_village(host, entity_id, &existing, None);
             return Some(existing);
         }
 
@@ -669,6 +788,7 @@ impl McaMod {
         if VILLAGER_DATA.set(host, holder, data.clone()).is_ok() {
             apply_visible_name(host, entity_id, &data.name);
             self.sync_tracking_sets(entity_id, &data);
+            self.sync_villager_into_village(host, entity_id, &data, None);
             Some(data)
         } else {
             None
@@ -882,6 +1002,7 @@ impl McaMod {
         }
 
         let _ = VILLAGER_DATA.set(host, holder, data.clone());
+        self.sync_villager_into_village(host, entity_id, &data, Some(&viewer));
         let hearts = data.hearts_for(&viewer);
         let relationship = data.relationship_for(&viewer);
 
@@ -1383,6 +1504,7 @@ impl McaMod {
                 }
 
                 let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                self.sync_villager_into_village(host, entity_id, &data, Some(&viewer));
 
                 // Registrar matrimonio en `FamilyTree` + `PlayerFamilyData`
                 if outcome.married_now {
@@ -1666,6 +1788,325 @@ impl McaMod {
             );
         }
     }
+
+    /// Registra o actualiza un aldeano dentro de su aldea más cercana y sincroniza corazones en `reputation`.
+    fn sync_villager_into_village(
+        &self,
+        host: &mut dyn Host,
+        entity_id: u32,
+        data: &VillagerData,
+        viewer_hex: Option<&str>,
+    ) {
+        let Some(ent_ref) = host.entity(entity_id) else {
+            return;
+        };
+        let Some(vpos) = host.entity_position(ent_ref) else {
+            return;
+        };
+        let bpos = [
+            vpos[0].floor() as i32,
+            vpos[1].floor() as i32,
+            vpos[2].floor() as i32,
+        ];
+        let v_uuid = villager_uuid_hex(host, entity_id);
+        let mut vm = load_village_manager(host);
+        let Some(vid) = vm.find_nearest_id(bpos, VILLAGE_MERGE_RADIUS) else {
+            return;
+        };
+        if let Some(village) = vm.villages.get_mut(&vid) {
+            let mut changed = false;
+            let resident = VillageResident {
+                uuid_hex: v_uuid.clone(),
+                name: data.name.clone(),
+                profession: data.profession.clone(),
+            };
+            if village.residents.get(&v_uuid) != Some(&resident) {
+                village.residents.insert(v_uuid.clone(), resident);
+                changed = true;
+            }
+            if let Some(phex) = viewer_hex {
+                let h = data.hearts_for(phex);
+                let prev = village
+                    .reputation
+                    .get(phex)
+                    .and_then(|m| m.get(&v_uuid))
+                    .copied();
+                if prev != Some(h) {
+                    village.set_reputation(phex, &v_uuid, h);
+                    changed = true;
+                }
+            } else {
+                for (phex, mem) in &data.memories {
+                    let prev = village
+                        .reputation
+                        .get(phex)
+                        .and_then(|m| m.get(&v_uuid))
+                        .copied();
+                    if prev != Some(mem.hearts) {
+                        village.set_reputation(phex, &v_uuid, mem.hearts);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                save_village_manager(host, vm);
+            }
+        }
+    }
+
+    /// Incorpora todos los aldeanos cargados dentro de `VILLAGE_MERGE_RADIUS` al registro civil de la aldea.
+    fn sync_loaded_villagers_into_village(&self, host: &mut dyn Host, village: &mut Village) {
+        let ids: Vec<u32> = self
+            .loaded_villagers
+            .read()
+            .ok()
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        let max_sq = VILLAGE_MERGE_RADIUS * VILLAGE_MERGE_RADIUS;
+        for eid in ids {
+            let Some(ent_ref) = host.entity(eid) else {
+                continue;
+            };
+            let Some(vpos) = host.entity_position(ent_ref) else {
+                continue;
+            };
+            let dx = vpos[0] - (village.center[0] as f64);
+            let dz = vpos[2] - (village.center[2] as f64);
+            if dx * dx + dz * dz > max_sq {
+                continue;
+            }
+            let Ok(Some(data)) = VILLAGER_DATA.get_existing(host, Holder::Entity(eid)) else {
+                continue;
+            };
+            let v_uuid = villager_uuid_hex(host, eid);
+            village.residents.insert(
+                v_uuid.clone(),
+                VillageResident {
+                    uuid_hex: v_uuid.clone(),
+                    name: data.name.clone(),
+                    profession: data.profession.clone(),
+                },
+            );
+            for (phex, mem) in &data.memories {
+                village.set_reputation(phex, &v_uuid, mem.hearts);
+            }
+        }
+    }
+
+    fn tell_village_full_report(
+        &self,
+        host: &mut dyn Host,
+        player_uuid: u128,
+        bp: &BlueprintSummary,
+    ) {
+        host.tell(
+            player_uuid,
+            Text::literal(format!(
+                "=== Aldea: {} ({}, {}, {}) ===",
+                bp.village_name, bp.center[0], bp.center[1], bp.center[2]
+            )),
+        );
+        host.tell(
+            player_uuid,
+            Text::literal(format!(
+                "  Rango: {} | Reputación: {} | Población: {}/{} camas | Impuestos: {}% ({} esm. pendientes)",
+                bp.rank.label_es(),
+                bp.reputation,
+                bp.population,
+                bp.max_population,
+                bp.tax_percent,
+                bp.pending_tax_emeralds
+            )),
+        );
+        if bp.buildings.is_empty() {
+            host.tell(
+                player_uuid,
+                Text::literal("  Edificios: Ninguno escaneado aún (usa /mca village scan o el Plano)."),
+            );
+        } else {
+            let b_str = bp
+                .buildings
+                .iter()
+                .map(|(lbl, _, beds, _)| {
+                    if *beds > 0 {
+                        format!("{lbl}({beds}c)")
+                    } else {
+                        lbl.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            host.tell(player_uuid, Text::literal(format!("  Edificios: {b_str}")));
+        }
+        let next_tasks: Vec<String> = bp
+            .tasks
+            .iter()
+            .filter(|(_, _, done)| !*done)
+            .take(4)
+            .map(|(r, t, _)| format!("{r}: {t}"))
+            .collect();
+        if !next_tasks.is_empty() {
+            host.tell(
+                player_uuid,
+                Text::literal(format!("  Próximos requisitos: {}", next_tasks.join(" | "))),
+            );
+        }
+        if !bp.residents.is_empty() {
+            let r_str = bp
+                .residents
+                .iter()
+                .take(12)
+                .map(|(n, p)| format!("{n} ({p})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            host.tell(
+                player_uuid,
+                Text::literal(format!("  Registro Civil ({}): {r_str}", bp.residents.len())),
+            );
+        }
+    }
+
+    fn handle_blueprint_action(
+        &self,
+        host: &mut dyn Host,
+        player_uuid: u128,
+        action: &str,
+        via_chest: bool,
+    ) {
+        let (player_name, player_pos) = host
+            .server_players()
+            .into_iter()
+            .find(|p| p.uuid == player_uuid)
+            .map(|p| (Some(p.name), p.position))
+            .or_else(|| host.acting_player().map(|p| (Some(p.name), p.position)))
+            .unwrap_or((None, [0.0, 64.0, 0.0]));
+        let bpos = [
+            player_pos[0].floor() as i32,
+            player_pos[1].floor() as i32,
+            player_pos[2].floor() as i32,
+        ];
+        let viewer = uuid_hex(player_uuid);
+        let seed = self.next_seed(player_uuid as u64);
+        let now = self.server_ticks.load(Ordering::Relaxed);
+
+        let mut vm = load_village_manager(host);
+        let village = vm.get_or_create_near(bpos, seed);
+        self.sync_loaded_villagers_into_village(host, village);
+        let adv = BTreeSet::new();
+        let rank = {
+            let Ok(cat) = self.catalog.read() else {
+                return;
+            };
+            village.rank_for(&viewer, &cat.rank_tasks, &adv)
+        };
+
+        let mut notice: Option<String> = None;
+        match action {
+            "scan" => {
+                let scanned = {
+                    let Ok(cat) = self.catalog.read() else {
+                        return;
+                    };
+                    scan_building_around(host, bpos, &cat)
+                };
+                if let Some((btype, beds)) = scanned {
+                    let (_, created) = village.upsert_building(&btype, bpos, beds);
+                    let verb = if created { "registrado" } else { "actualizado" };
+                    notice = Some(format!(
+                        "Edificio {verb}: {} ({beds} camas).",
+                        building_label_es(&btype.name)
+                    ));
+                } else {
+                    notice = Some(
+                        "No se detectó ningún edificio MCA aquí (necesitas camas, cofres, yunque/horno, etc.)."
+                            .to_owned(),
+                    );
+                }
+            }
+            "tax_down" => {
+                if rank.is_at_least(Rank::Merchant) {
+                    village.taxes = (village.taxes - 0.1).clamp(0.0, 1.0);
+                    notice = Some(format!(
+                        "Impuestos ajustados al {}%.",
+                        (village.taxes * 100.0).round() as u8
+                    ));
+                } else {
+                    notice = Some("Necesitas rango Comerciante para ajustar impuestos.".to_owned());
+                }
+            }
+            "tax_up" => {
+                if rank.is_at_least(Rank::Merchant) {
+                    village.taxes = (village.taxes + 0.1).clamp(0.0, 1.0);
+                    notice = Some(format!(
+                        "Impuestos ajustados al {}%.",
+                        (village.taxes * 100.0).round() as u8
+                    ));
+                } else {
+                    notice = Some("Necesitas rango Comerciante para ajustar impuestos.".to_owned());
+                }
+            }
+            "collect" => {
+                if village.pending_tax_emeralds == 0 {
+                    // Si la aldea tiene almacén y población, permite recaudar manualmente temporada
+                    if village.has_building("storage") && village.population() > 0 {
+                        let res = village.run_tax_season(seed ^ now);
+                        village.last_tax_tick = now;
+                        host.tell(player_uuid, Text::literal(res.message_es.clone()));
+                    } else {
+                        notice = Some(
+                            "Sin impuestos pendientes (necesitas edificio Almacén y residentes)."
+                                .to_owned(),
+                        );
+                    }
+                }
+                if village.pending_tax_emeralds > 0 {
+                    let qty = village.pending_tax_emeralds.min(64);
+                    let stack = ItemStack::new("minecraft:emerald", qty);
+                    let given = if host.give_stack(player_uuid, stack).is_none() {
+                        true
+                    } else if let Some(ref pname) = player_name
+                        && host.acting_player().is_some_and(|p| p.uuid == player_uuid)
+                    {
+                        let _ = host.run_command(&format!("give {pname} minecraft:emerald {qty}"));
+                        true
+                    } else {
+                        false
+                    };
+                    if given {
+                        village.pending_tax_emeralds -= qty;
+                        notice = Some(format!("Cobradas {qty} esmeraldas de impuestos."));
+                    } else {
+                        notice = Some("Tu inventario está lleno para cobrar esmeraldas.".to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let summary = {
+            let Ok(cat) = self.catalog.read() else {
+                return;
+            };
+            build_blueprint_summary(village, &viewer, &cat.rank_tasks, &adv)
+        };
+        save_village_manager(host, vm);
+
+        if let Some(ref msg) = notice {
+            host.tell(player_uuid, Text::literal(format!("[MCA] {msg}")));
+        }
+
+        if via_chest {
+            if action == "report" {
+                self.tell_village_full_report(host, player_uuid, &summary);
+            }
+            host.set_menu_items(player_uuid, build_starling_blueprint_items(&summary));
+        } else {
+            let pkt = ServerToClient::BlueprintView { summary, notice };
+            if let Ok(bytes) = encode_message(&pkt) {
+                let _ = host.net_send_to_player(player_uuid, CHANNEL_S2C, &bytes);
+            }
+        }
+    }
 }
 
 impl Hooks for McaMod {
@@ -1692,6 +2133,12 @@ impl Hooks for McaMod {
         event
             .listeners
             .push(NativeReloadListener::json(LISTENER_LANG, "mca_lang"));
+        event
+            .listeners
+            .push(NativeReloadListener::json(LISTENER_BUILDINGS, "building_types"));
+        event
+            .listeners
+            .push(NativeReloadListener::json(LISTENER_TASKS, "tasks"));
     }
 
     fn server_reload_listener_apply(
@@ -1709,6 +2156,8 @@ impl Hooks for McaMod {
             LISTENER_GIFTS => cat.load_gifts(event.files),
             LISTENER_DIALOGUES => cat.load_dialogues(event.files),
             LISTENER_LANG => cat.load_lang(event.files),
+            LISTENER_BUILDINGS => cat.load_building_types(event.files),
+            LISTENER_TASKS => cat.load_tasks(event.files),
             _ => {}
         }
     }
@@ -1730,7 +2179,7 @@ impl Hooks for McaMod {
         save_player_family(host, event.player, pf);
 
         let msg = format!(
-            "[MCA] Bienvenido, {}! Horizon MCA v{} (Fidelidad 1:1 + Fase 5B: Inventario, Editor, Tareas y Guardias).",
+            "[MCA] Bienvenido, {}! Horizon MCA v{} (Fase 6A: Aldeas, 26 Edificios, Rangos, Impuestos y Plano).",
             event.name, MOD_VERSION
         );
         host.tell(event.player, Text::literal(msg));
@@ -1756,6 +2205,9 @@ impl Hooks for McaMod {
             map.remove(&event.player);
         }
         if let Ok(mut map) = self.active_inv_menus.write() {
+            map.remove(&event.player);
+        }
+        if let Ok(mut map) = self.active_bp_menus.write() {
             map.remove(&event.player);
         }
     }
@@ -1784,6 +2236,9 @@ impl Hooks for McaMod {
         _host: &mut dyn Host,
         event: &mut EntityLeaveLevelEvent<'_>,
     ) {
+        if let Ok(mut loaded) = self.loaded_villagers.write() {
+            loaded.remove(&event.entity);
+        }
         if let Ok(mut mobs) = self.tracked_mobs.write() {
             mobs.remove(&event.entity);
         }
@@ -1864,7 +2319,12 @@ impl Hooks for McaMod {
         let item_id = event.stack.item.as_ref();
         if !matches!(
             item_id,
-            "mca:baby_boy" | "mca:baby_girl" | "mca:family_tree" | "mca:whistle"
+            "mca:baby_boy"
+                | "mca:baby_girl"
+                | "mca:family_tree"
+                | "mca:whistle"
+                | "mca:blueprint"
+                | "mca:civil_registry"
         ) {
             return Flow::Continue;
         }
@@ -1874,6 +2334,39 @@ impl Hooks for McaMod {
         let viewer = uuid_hex(player.uuid);
 
         match item_id {
+            "mca:blueprint" => {
+                let is_native = self
+                    .native_clients
+                    .read()
+                    .ok()
+                    .is_some_and(|set| set.contains(&player.uuid));
+                if is_native {
+                    self.handle_blueprint_action(host, player.uuid, "open", false);
+                } else if let Ok(mut q) = self.pending_bp_opens.lock() {
+                    q.push(player.uuid);
+                }
+                Flow::Cancel
+            }
+            "mca:civil_registry" => {
+                let bpos = [
+                    player.position[0].floor() as i32,
+                    player.position[1].floor() as i32,
+                    player.position[2].floor() as i32,
+                ];
+                let mut vm = load_village_manager(host);
+                let village = vm.get_or_create_near(bpos, self.next_seed(player.uuid as u64));
+                self.sync_loaded_villagers_into_village(host, village);
+                let adv = BTreeSet::new();
+                let bp = {
+                    let Ok(cat) = self.catalog.read() else {
+                        return Flow::Cancel;
+                    };
+                    build_blueprint_summary(village, &viewer, &cat.rank_tasks, &adv)
+                };
+                save_village_manager(host, vm);
+                self.tell_village_full_report(host, player.uuid, &bp);
+                Flow::Cancel
+            }
             "mca:family_tree" => {
                 let p_node = FamilyTree::player_node_id(&viewer);
                 self.tell_family_summary(host, player.uuid, &p_node, &player.name);
@@ -2308,6 +2801,77 @@ impl Hooks for McaMod {
                             window,
                         },
                     );
+                }
+            }
+        }
+
+        // 1C. Abrir menús cofre de Plano de Aldea diferidos (Starling Android)
+        let bp_reqs: Vec<u128> = {
+            if let Ok(mut q) = self.pending_bp_opens.lock() {
+                if q.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut *q)
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        for pu in bp_reqs {
+            let ppos = host
+                .server_players()
+                .into_iter()
+                .find(|p| p.uuid == pu)
+                .map(|p| p.position)
+                .unwrap_or([0.0, 64.0, 0.0]);
+            let bpos = [
+                ppos[0].floor() as i32,
+                ppos[1].floor() as i32,
+                ppos[2].floor() as i32,
+            ];
+            let viewer = uuid_hex(pu);
+            let mut vm = load_village_manager(host);
+            let village = vm.get_or_create_near(bpos, self.next_seed(pu as u64));
+            self.sync_loaded_villagers_into_village(host, village);
+            let adv = BTreeSet::new();
+            let bp = {
+                let Ok(cat) = self.catalog.read() else {
+                    continue;
+                };
+                build_blueprint_summary(village, &viewer, &cat.rank_tasks, &adv)
+            };
+            save_village_manager(host, vm);
+            let title = format!("Plano: {} ({})", bp.village_name, bp.rank.label_es());
+            let items = build_starling_blueprint_items(&bp);
+            if let Some(window) = host.open_menu(pu, 3, Text::literal(title), items)
+                && let Ok(mut map) = self.active_bp_menus.write()
+            {
+                map.insert(pu, window);
+            }
+        }
+
+        // 1D. Temporada automática de impuestos (`VillageTaxesManager`: cada `taxSeason = 168_000` ticks)
+        if now % 200 == 0 {
+            let mut vm = load_village_manager(host);
+            let mut changed = false;
+            let mut announcements = Vec::new();
+            for village in vm.villages.values_mut() {
+                if village.has_building("storage")
+                    && village.population() > 0
+                    && now.saturating_sub(village.last_tax_tick) >= TAX_SEASON_TICKS
+                {
+                    let res = village.run_tax_season(self.next_seed(now ^ village.id as u64));
+                    village.last_tax_tick = now;
+                    changed = true;
+                    announcements.push(res.message_es);
+                }
+            }
+            if changed {
+                save_village_manager(host, vm);
+                for msg in announcements {
+                    for p in host.server_players() {
+                        host.tell(p.uuid, Text::literal(msg.clone()));
+                    }
                 }
             }
         }
@@ -2850,6 +3414,28 @@ impl Hooks for McaMod {
     }
 
     fn menu_clicked(&self, host: &mut dyn Host, event: &mut MenuClickedEvent) {
+        // 0. Menú cofre de Plano de Aldea (`mca:blueprint`) en Starling (Android)
+        let bp_window = self
+            .active_bp_menus
+            .read()
+            .ok()
+            .and_then(|map| map.get(&event.uuid).copied());
+        if bp_window == Some(event.window) {
+            let Ok(slot) = usize::try_from(event.slot) else {
+                return;
+            };
+            match slot {
+                11 => self.handle_blueprint_action(host, event.uuid, "scan", true),
+                12 => self.handle_blueprint_action(host, event.uuid, "tax_down", true),
+                13 => self.handle_blueprint_action(host, event.uuid, "tax_up", true),
+                14 => self.handle_blueprint_action(host, event.uuid, "collect", true),
+                15 => self.handle_blueprint_action(host, event.uuid, "report", true),
+                s if s == CHEST_CLOSE_SLOT => host.close_menu(event.uuid),
+                _ => {}
+            }
+            return;
+        }
+
         // 1. Menú de inventario persistente del aldeano (PC y Starling Android)
         let inv_session = self
             .active_inv_menus
@@ -3085,6 +3671,11 @@ impl Hooks for McaMod {
     }
 
     fn menu_closed(&self, host: &mut dyn Host, event: &mut MenuClosedEvent) {
+        if let Ok(mut map) = self.active_bp_menus.write()
+            && map.get(&event.uuid) == Some(&event.window)
+        {
+            map.remove(&event.uuid);
+        }
         if let Ok(mut map) = self.active_inv_menus.write()
             && map.get(&event.uuid).is_some_and(|s| s.window == event.window)
         {
@@ -3252,6 +3843,13 @@ impl Hooks for McaMod {
             .push(NativeCommand::new("mca chore <task:word>"));
         event.commands.push(NativeCommand::new("mca guard"));
         event.commands.push(NativeCommand::new("mca inv"));
+        event.commands.push(NativeCommand::new("mca village"));
+        event
+            .commands
+            .push(NativeCommand::new("mca village <sub:word>"));
+        event
+            .commands
+            .push(NativeCommand::new("mca village <sub:word> <arg:word>"));
         event.commands.push(NativeCommand::new("mca help"));
     }
 
@@ -3273,7 +3871,7 @@ impl Hooks for McaMod {
                 host.tell(
                     player_id,
                     Text::literal(format!(
-                        "[MCA] Horizon MCA v{} (proto {}, Fase 5A: Familia, Bebés, Árbol y Seguir/Quedarse).",
+                        "[MCA] Horizon MCA v{} (proto {}, Fase 6A: Aldeas, Edificios, Rangos, Impuestos y Plano).",
                         MOD_VERSION, PROTOCOL_VERSION
                     )),
                 );
@@ -3440,7 +4038,8 @@ impl Hooks for McaMod {
                     Ok(Some(mut data)) => {
                         let new_val = data.set_hearts(&viewer, amount);
                         let name = data.name.clone();
-                        let _ = VILLAGER_DATA.set(host, holder, data);
+                        let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                        self.sync_villager_into_village(host, entity_id, &data, Some(&viewer));
                         host.tell(
                             player_id,
                             Text::literal(format!(
@@ -3740,11 +4339,99 @@ impl Hooks for McaMod {
                     });
                 }
             }
+            McaCommand::VillageInfo => {
+                let bpos = [
+                    event.player.position[0].floor() as i32,
+                    event.player.position[1].floor() as i32,
+                    event.player.position[2].floor() as i32,
+                ];
+                let mut vm = load_village_manager(host);
+                let village = vm.get_or_create_near(bpos, self.next_seed(player_id as u64));
+                self.sync_loaded_villagers_into_village(host, village);
+                let adv = BTreeSet::new();
+                let bp = {
+                    let Ok(cat) = self.catalog.read() else {
+                        return Flow::Cancel;
+                    };
+                    build_blueprint_summary(village, &viewer, &cat.rank_tasks, &adv)
+                };
+                save_village_manager(host, vm);
+                self.tell_village_full_report(host, player_id, &bp);
+            }
+            McaCommand::VillageScan => {
+                let bpos = [
+                    event.player.position[0].floor() as i32,
+                    event.player.position[1].floor() as i32,
+                    event.player.position[2].floor() as i32,
+                ];
+                let scanned = {
+                    let Ok(cat) = self.catalog.read() else {
+                        return Flow::Cancel;
+                    };
+                    scan_building_around(host, bpos, &cat)
+                };
+                let mut vm = load_village_manager(host);
+                let village = vm.get_or_create_near(bpos, self.next_seed(player_id as u64));
+                self.sync_loaded_villagers_into_village(host, village);
+                if let Some((btype, beds)) = scanned {
+                    let (_, created) = village.upsert_building(&btype, bpos, beds);
+                    let verb = if created { "registrado" } else { "actualizado" };
+                    let vname = village.name.clone();
+                    save_village_manager(host, vm);
+                    host.tell(
+                        player_id,
+                        Text::literal(format!(
+                            "[MCA] Edificio {verb} en {vname}: {} ({beds} camas).",
+                            building_label_es(&btype.name)
+                        )),
+                    );
+                } else {
+                    host.tell(
+                        player_id,
+                        Text::literal("[MCA] No se detectó ningún edificio MCA alrededor de tu posición."),
+                    );
+                }
+            }
+            McaCommand::VillageRename(new_name) => {
+                let bpos = [
+                    event.player.position[0].floor() as i32,
+                    event.player.position[1].floor() as i32,
+                    event.player.position[2].floor() as i32,
+                ];
+                let mut vm = load_village_manager(host);
+                let village = vm.get_or_create_near(bpos, self.next_seed(player_id as u64));
+                village.name = new_name.trim().to_owned();
+                let vname = village.name.clone();
+                save_village_manager(host, vm);
+                host.tell(
+                    player_id,
+                    Text::literal(format!("[MCA] Aldea renombrada a '{vname}'.")),
+                );
+            }
+            McaCommand::VillageTax(pct) => {
+                let bpos = [
+                    event.player.position[0].floor() as i32,
+                    event.player.position[1].floor() as i32,
+                    event.player.position[2].floor() as i32,
+                ];
+                let mut vm = load_village_manager(host);
+                let village = vm.get_or_create_near(bpos, self.next_seed(player_id as u64));
+                village.taxes = (pct.min(100) as f32) / 100.0;
+                let vname = village.name.clone();
+                save_village_manager(host, vm);
+                host.tell(
+                    player_id,
+                    Text::literal(format!("[MCA] Impuestos de {vname} establecidos al {pct}%.")),
+                );
+            }
+            McaCommand::VillageCollect => {
+                self.handle_blueprint_action(host, player_id, "collect", false);
+            }
             McaCommand::Help => {
                 host.tell(
                     player_id,
                     Text::literal(
-                        "[MCA] Comandos: /mca spawn [male|female] [oficio] | /mca family | /mca name-baby <nombre> | /mca grow | /mca inv | /mca chore <harvest|chop|hunt|fish|prospect|none> | /mca guard | /mca propose <jugador> | /mca accept | /mca divorce | /mca set-hearts <n> | /mca inspect",
+                        "[MCA] Comandos: /mca spawn | /mca village [scan|rename|tax|collect] | /mca family | /mca name-baby | /mca grow | /mca inv | /mca chore <tarea> | /mca guard | /mca propose | /mca accept | /mca divorce | /mca set-hearts <n>",
                     ),
                 );
             }
@@ -3832,6 +4519,8 @@ impl Hooks for McaMod {
                         in_gift_mode: false,
                         dialogue: None,
                         family_tree: None,
+                        blueprint: None,
+                        blueprint_tab: 0,
                         last_speech: None,
                         last_delta: None,
                         last_analysis: prev_analysis,
@@ -3960,7 +4649,45 @@ impl Hooks for McaMod {
                         in_gift_mode: false,
                         dialogue: None,
                         family_tree: None,
+                        blueprint: None,
+                        blueprint_tab: 0,
                         last_speech: Some("Editor de apariencia: elige pelo, color, ropa u ojos.".to_owned()),
+                        last_delta: None,
+                        last_analysis: None,
+                    });
+                }
+                if !host.mod_screen_open(MOD_SCREEN_ID) {
+                    self.queue_client_action(PendingClientAction::OpenScreen);
+                }
+            }
+            ServerToClient::BlueprintView { summary, notice } => {
+                let prev_tab = self
+                    .client_ui
+                    .read()
+                    .ok()
+                    .and_then(|u| u.as_ref().map(|s| s.blueprint_tab))
+                    .unwrap_or(0);
+                if let Ok(mut ui_guard) = self.client_ui.write() {
+                    *ui_guard = Some(InteractUiState {
+                        entity_id: 0,
+                        villager: VillagerData::default(),
+                        player_hearts: 0,
+                        relationship: RelationshipState::Single,
+                        spouse_name: None,
+                        father_name: None,
+                        mother_name: None,
+                        can_trade: false,
+                        move_state: MoveState::Move,
+                        chore: mca_core::chores::Chore::None,
+                        is_guard: false,
+                        held_item: None,
+                        page: ScreenPage::Blueprint,
+                        in_gift_mode: false,
+                        dialogue: None,
+                        family_tree: None,
+                        blueprint: Some(summary),
+                        blueprint_tab: prev_tab,
+                        last_speech: notice,
                         last_delta: None,
                         last_analysis: None,
                     });
@@ -4031,8 +4758,13 @@ impl Hooks for McaMod {
                     let _ = host.net_send_to_player(event.player, CHANNEL_S2C, &bytes);
                 }
             }
+            ClientToServer::BlueprintAction { action } => {
+                self.handle_blueprint_action(host, event.player, &action, false);
+            }
             ClientToServer::CloseInteract { entity_id } => {
-                release_villager_from_interaction(host, entity_id);
+                if entity_id != 0 {
+                    release_villager_from_interaction(host, entity_id);
+                }
                 if let Ok(mut map) = self.active_interactions.write()
                     && map
                         .get(&event.player)

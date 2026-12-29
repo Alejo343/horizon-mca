@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::village::{BuildingTypeDef, Rank, RankTaskDef};
 use crate::villager::Gender;
 
 /// Generador pseudoaleatorio determinista ligero (SplitMix64).
@@ -309,6 +310,8 @@ pub struct McaCatalog {
     pub dialogues: HashMap<String, DialogueQuestionDef>,
     pub item_tags: HashMap<String, Vec<String>>,
     pub lang: McaLangBank,
+    pub building_types: Vec<BuildingTypeDef>,
+    pub rank_tasks: BTreeMap<Rank, Vec<RankTaskDef>>,
 }
 
 const FALLBACK_MALE_NAMES: &[&str] = &[
@@ -410,6 +413,47 @@ impl McaCatalog {
             }
         }
         self.hair_layers = pool;
+    }
+
+    /// Carga los 26 tipos oficiales de edificio desde `data/mca/building_types/*.json`.
+    pub fn load_building_types(&mut self, files: &[(String, Value)]) {
+        let mut out = Vec::new();
+        for (id, value) in files {
+            let name = id
+                .rsplit('/')
+                .next()
+                .unwrap_or(id)
+                .rsplit(':')
+                .next()
+                .unwrap_or(id)
+                .to_owned();
+            if let Some(bt) = BuildingTypeDef::from_json(name, value) {
+                out.push(bt);
+            }
+        }
+        out.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.name.cmp(&b.name)));
+        self.building_types = out;
+    }
+
+    /// Carga las tareas oficiales de rango desde `data/mca/tasks/*.json` (`Tasks.java`).
+    pub fn load_tasks(&mut self, files: &[(String, Value)]) {
+        let mut map: BTreeMap<Rank, Vec<RankTaskDef>> = BTreeMap::new();
+        for (id, value) in files {
+            let Some(arr) = value.as_array() else {
+                continue;
+            };
+            let key = id
+                .rsplit('/')
+                .next()
+                .unwrap_or(id)
+                .rsplit(':')
+                .next()
+                .unwrap_or(id);
+            let rank = Rank::from_name(key);
+            let list: Vec<RankTaskDef> = arr.iter().filter_map(RankTaskDef::from_json).collect();
+            map.insert(rank, list);
+        }
+        self.rank_tasks = map;
     }
 
     /// Carga completa de `data/mca/gifts/*.json` siguiendo `GiftType.fromJson`.
