@@ -170,6 +170,17 @@ struct ActiveInventoryMenu {
     window: i32,
 }
 
+/// Destino persistente de navegación A* para tareas autónomas (`Chore`) y guardias (`Guard`).
+#[derive(Clone, Debug)]
+struct NavTarget {
+    pos: [f64; 3],
+    look_at: [f64; 3],
+    reach: i32,
+    stop_dist: f64,
+    speed: f64,
+    last_path_tick: u64,
+}
+
 #[derive(Default)]
 struct McaMod {
     next_nonce: AtomicU64,
@@ -196,6 +207,8 @@ struct McaMod {
     chore_villagers: RwLock<HashSet<u32>>,
     /// Aldeanos en modo guardia (`is_guard == true`).
     guard_villagers: RwLock<HashSet<u32>>,
+    /// Destinos activos de navegación A* real (`mob_navigate` / `mob_stop` / `mob_look_at`).
+    active_nav_targets: RwLock<HashMap<u32, NavTarget>>,
     /// Mobs vivos rastreados (`entity_id -> kind`) para caza (`Hunt`) y combate de guardias (`Guard`).
     tracked_mobs: RwLock<HashMap<u32, String>>,
     /// Caché cliente de aldeanos visibles para render humanoide 64x64.
@@ -450,29 +463,63 @@ fn set_single_block(host: &mut dyn Host, dim: &str, pos: [i32; 3], block_state: 
     host.edit_blocks(dim, &edit).is_ok()
 }
 
-fn step_villager_towards(host: &mut dyn Host, entity_id: u32, target: [f64; 3], stop_dist: f64) -> f64 {
+/// Registra o actualiza un destino de navegación A* real (`mob_navigate` + `mob_look_at`)
+/// para que el aldeano camine hacia el objetivo cada tick sin pelear contra su Brain vanilla.
+fn set_nav_target(
+    targets: &RwLock<HashMap<u32, NavTarget>>,
+    host: &mut dyn Host,
+    entity_id: u32,
+    pos: [f64; 3],
+    look_at: [f64; 3],
+    reach: i32,
+    stop_dist: f64,
+    speed: f64,
+    now: u64,
+) -> f64 {
     let Some(ent_ref) = host.entity(entity_id) else {
         return f64::MAX;
     };
     let Some(vpos) = host.entity_position(ent_ref) else {
         return f64::MAX;
     };
-    let dx = target[0] - vpos[0];
-    let dy = target[1] - vpos[1];
-    let dz = target[2] - vpos[2];
-    let horiz_sq = dx * dx + dz * dz;
-    if horiz_sq > 0.04 {
-        let yaw = (-dx).atan2(dz).to_degrees() as f32;
-        let _ = host.entity_set_rotation(ent_ref, yaw, 0.0);
-        let _ = host.entity_set_head_yaw(ent_ref, yaw);
-    }
-    let dist = (horiz_sq + dy * dy).sqrt();
+    let dist = dist_sq(vpos, pos).sqrt();
+    let need_repath = if let Ok(map) = targets.read() {
+        match map.get(&entity_id) {
+            Some(prev) => dist_sq(prev.pos, pos) > 1.0 || now.saturating_sub(prev.last_path_tick) >= 10,
+            None => true,
+        }
+    } else {
+        true
+    };
     if dist > stop_dist {
-        let hdist = horiz_sq.sqrt().max(0.1);
-        let boost_y = if dy > 0.45 { 0.34 } else { 0.02 };
-        let _ = host.entity_push(ent_ref, [(dx / hdist) * 0.28, boost_y, (dz / hdist) * 0.28]);
+        if need_repath || !host.mob_navigating("minecraft:overworld", entity_id) {
+            let _ = host.mob_navigate("minecraft:overworld", entity_id, pos, reach, speed);
+        }
+    } else {
+        let _ = host.mob_stop("minecraft:overworld", entity_id);
+    }
+    let _ = host.mob_look_at("minecraft:overworld", entity_id, look_at);
+    if let Ok(mut map) = targets.write() {
+        map.insert(
+            entity_id,
+            NavTarget {
+                pos,
+                look_at,
+                reach,
+                stop_dist,
+                speed,
+                last_path_tick: now,
+            },
+        );
     }
     dist
+}
+
+fn clear_nav_target(targets: &RwLock<HashMap<u32, NavTarget>>, host: &mut dyn Host, entity_id: u32) {
+    if let Ok(mut map) = targets.write() {
+        map.remove(&entity_id);
+    }
+    let _ = host.mob_stop("minecraft:overworld", entity_id);
 }
 
 /// Construye el menú cofre de sub-opciones para un `DialoguePromptData` en Starling (Android).
@@ -1021,6 +1068,8 @@ impl McaMod {
                 };
                 let _ = VILLAGER_DATA.set(host, holder, data.clone());
                 self.sync_tracking_sets(entity_id, &data);
+                // Cancelar inmediatamente cualquier ruta previa del Brain vanilla
+                clear_nav_target(&self.active_nav_targets, host, entity_id);
                 if new_state == MoveState::Stay {
                     if let Some(ent_ref) = host.entity(entity_id) {
                         let _ = host.entity_merge_nbt(ent_ref, [("NoAI".into(), Tag::Byte(1))].into());
@@ -1437,6 +1486,7 @@ impl McaMod {
                 }
                 let _ = VILLAGER_DATA.set(host, holder, data.clone());
                 self.sync_tracking_sets(entity_id, &data);
+                clear_nav_target(&self.active_nav_targets, host, entity_id);
                 let speech = if data.is_guard {
                     "¡A tus órdenes! Vigilaré la aldea y atacaré a los monstruos cercanos.".to_owned()
                 } else {
@@ -1493,6 +1543,7 @@ impl McaMod {
                 }
                 let _ = VILLAGER_DATA.set(host, holder, data.clone());
                 self.sync_tracking_sets(entity_id, &data);
+                clear_nav_target(&self.active_nav_targets, host, entity_id);
                 let speech = if chore == Chore::None {
                     "He dejado mi tarea actual.".to_owned()
                 } else {
@@ -1747,6 +1798,9 @@ impl Hooks for McaMod {
         }
         if let Ok(mut grow) = self.growing_villagers.write() {
             grow.remove(&event.entity);
+        }
+        if let Ok(mut nav) = self.active_nav_targets.write() {
+            nav.remove(&event.entity);
         }
     }
 
@@ -2258,8 +2312,10 @@ impl Hooks for McaMod {
             }
         }
 
-        // 2. IA de seguimiento (`MoveState::Follow`) cada 6 ticks (~0.3s)
-        if now % 6 == 0 {
+        // 2. Navegación A* real cada tick para `MoveState::Follow` (`mob_navigate` + `mob_stop` + `mob_look_at`)
+        // Al ejecutarse cada tick y sustituir la ruta de `PathNavigation`, el Brain vanilla nunca pelea
+        // ni camina hacia atrás mirando a su antiguo punto de aldea.
+        {
             let followers: Vec<(u32, String)> = self
                 .following_villagers
                 .read()
@@ -2283,37 +2339,87 @@ impl Hooks for McaMod {
                     else {
                         continue;
                     };
-                    let dx = player.position[0] - vpos[0];
-                    let dy = player.position[1] - vpos[1];
-                    let dz = player.position[2] - vpos[2];
-                    let horiz_sq = dx * dx + dz * dz;
-                    if horiz_sq > 0.04 {
-                        let yaw = (-dx).atan2(dz).to_degrees() as f32;
-                        let _ = host.entity_set_rotation(ent_ref, yaw, 0.0);
-                        let _ = host.entity_set_head_yaw(ent_ref, yaw);
-                    }
-                    let dist = (horiz_sq + dy * dy).sqrt();
+                    let ppos = player.position;
+                    let peye = [ppos[0], ppos[1] + 1.62, ppos[2]];
+                    let dx = ppos[0] - vpos[0];
+                    let dy = ppos[1] - vpos[1];
+                    let dz = ppos[2] - vpos[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                     if dist > 22.0 {
                         let tp_pos = [
-                            player.position[0] - (dx / dist) * 2.0,
-                            player.position[1],
-                            player.position[2] - (dz / dist) * 2.0,
+                            ppos[0] - (dx / dist) * 2.0,
+                            ppos[1],
+                            ppos[2] - (dz / dist) * 2.0,
                         ];
                         let _ = host.entity_teleport_to(ent_ref, tp_pos, None);
+                        let _ = host.mob_stop("minecraft:overworld", eid);
                     } else if dist > 2.8 {
-                        let hdist = horiz_sq.sqrt().max(0.1);
-                        let boost_y = if dy > 0.5 { 0.32 } else { 0.02 };
-                        let _ = host.entity_push(
-                            ent_ref,
-                            [(dx / hdist) * 0.24, boost_y, (dz / hdist) * 0.24],
-                        );
+                        if now % 4 == 0 || !host.mob_navigating("minecraft:overworld", eid) {
+                            let _ = host.mob_navigate("minecraft:overworld", eid, ppos, 2, 0.72);
+                        }
+                    } else {
+                        // Llegó junto al jugador: frenar navegación para anular cualquier WalkTarget vanilla
+                        let _ = host.mob_stop("minecraft:overworld", eid);
                     }
+                    let _ = host.mob_look_at("minecraft:overworld", eid, peye);
                 }
                 if !stale.is_empty()
                     && let Ok(mut m) = self.following_villagers.write()
                 {
                     for eid in stale {
                         m.remove(&eid);
+                    }
+                }
+            }
+        }
+
+        // 2B. Mantener cada tick la navegación A* activa de Tareas y Guardias (evita que retrocedan)
+        {
+            let nav_list: Vec<(u32, NavTarget)> = self
+                .active_nav_targets
+                .read()
+                .ok()
+                .map(|m| m.iter().map(|(&id, t)| (id, t.clone())).collect())
+                .unwrap_or_default();
+            let mut stale = Vec::new();
+            let mut repathed = Vec::new();
+            for (eid, nav) in nav_list {
+                let Some(ent_ref) = host.entity(eid) else {
+                    stale.push(eid);
+                    continue;
+                };
+                let Some(vpos) = host.entity_position(ent_ref) else {
+                    stale.push(eid);
+                    continue;
+                };
+                let dist = dist_sq(vpos, nav.pos).sqrt();
+                if dist > nav.stop_dist {
+                    if now.saturating_sub(nav.last_path_tick) >= 6
+                        || !host.mob_navigating("minecraft:overworld", eid)
+                    {
+                        let _ = host.mob_navigate(
+                            "minecraft:overworld",
+                            eid,
+                            nav.pos,
+                            nav.reach,
+                            nav.speed,
+                        );
+                        repathed.push(eid);
+                    }
+                } else {
+                    let _ = host.mob_stop("minecraft:overworld", eid);
+                }
+                let _ = host.mob_look_at("minecraft:overworld", eid, nav.look_at);
+            }
+            if (!stale.is_empty() || !repathed.is_empty())
+                && let Ok(mut map) = self.active_nav_targets.write()
+            {
+                for eid in stale {
+                    map.remove(&eid);
+                }
+                for eid in repathed {
+                    if let Some(t) = map.get_mut(&eid) {
+                        t.last_path_tick = now;
                     }
                 }
             }
@@ -2407,7 +2513,18 @@ impl Hooks for McaMod {
                         }
                     }
                     if let Some((target_id, tpos, _)) = best {
-                        let dist = step_villager_towards(host, gid, tpos, 2.4);
+                        let look = [tpos[0], tpos[1] + 1.1, tpos[2]];
+                        let dist = set_nav_target(
+                            &self.active_nav_targets,
+                            host,
+                            gid,
+                            tpos,
+                            look,
+                            1,
+                            2.4,
+                            0.78,
+                            now,
+                        );
                         if dist <= 3.3 {
                             let dmg = weapon_damage(inv_best_weapon(&data.inventory));
                             let hp = read_entity_health(host, target_id);
@@ -2415,6 +2532,7 @@ impl Hooks for McaMod {
                             if new_hp <= 0.0 {
                                 let _ = host.kill_mob("minecraft:overworld", target_id);
                                 dead_mobs.push(target_id);
+                                clear_nav_target(&self.active_nav_targets, host, gid);
                             } else {
                                 let _ = host.set_mob_health("minecraft:overworld", target_id, new_hp);
                                 let dx = tpos[0] - gpos[0];
@@ -2439,6 +2557,8 @@ impl Hooks for McaMod {
                                 }
                             }
                         }
+                    } else {
+                        clear_nav_target(&self.active_nav_targets, host, gid);
                     }
                 }
                 if !dead_mobs.is_empty()
@@ -2451,8 +2571,8 @@ impl Hooks for McaMod {
             }
         }
 
-        // 5. IA de Tareas Autónomas (`Chore`: Harvest, Chop, Hunt, Fish, Prospect) cada 30 ticks (1.5s)
-        if now % 30 == 0 {
+        // 5. IA de Tareas Autónomas (`Chore`: Harvest, Chop, Hunt, Fish, Prospect) cada 15 ticks (0.75s)
+        if now % 15 == 0 {
             let workers: Vec<u32> = self
                 .chore_villagers
                 .read()
@@ -2472,6 +2592,7 @@ impl Hooks for McaMod {
                 };
                 if data.chore == Chore::None {
                     self.sync_tracking_sets(wid, &data);
+                    clear_nav_target(&self.active_nav_targets, host, wid);
                     continue;
                 }
                 let owner_uuid = data
@@ -2485,6 +2606,7 @@ impl Hooks for McaMod {
                     data.chore_owner = None;
                     let _ = VILLAGER_DATA.set(host, holder, data.clone());
                     self.sync_tracking_sets(wid, &data);
+                    clear_nav_target(&self.active_nav_targets, host, wid);
                     if let Some(pu) = owner_uuid {
                         host.tell(pu, Text::literal(msg));
                     }
@@ -2497,52 +2619,86 @@ impl Hooks for McaMod {
 
                 match data.chore {
                     Chore::Harvest => {
-                        let mut found = None;
-                        'scan_crop: for dy in -1..=2 {
-                            for dx in -6..=6 {
-                                for dz in -6..=6 {
+                        let mut best: Option<([i32; 3], &'static str, &'static str, u32, i32)> = None;
+                        for dy in -1..=2 {
+                            for dx in -8..=8 {
+                                for dz in -8..=8 {
                                     let p = [bx + dx, by + dy, bz + dz];
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    if best.is_some_and(|b| d2 >= b.4) {
+                                        continue;
+                                    }
                                     let blk = host.block(p);
                                     if let Some((max_age, replant, drop_item, qty)) =
                                         harvestable_crop(&blk)
                                         && host.block_property(p, "age").as_deref() == Some(max_age)
                                     {
-                                        found = Some((p, replant, drop_item, qty));
-                                        break 'scan_crop;
+                                        best = Some((p, replant, drop_item, qty, d2));
                                     }
                                 }
                             }
                         }
-                        if let Some((cpos, replant, drop_item, qty)) = found {
+                        if let Some((cpos, replant, drop_item, qty, _)) = best {
                             let target = [cpos[0] as f64 + 0.5, cpos[1] as f64, cpos[2] as f64 + 0.5];
-                            let d = step_villager_towards(host, wid, target, 2.0);
+                            let d = set_nav_target(
+                                &self.active_nav_targets,
+                                host,
+                                wid,
+                                target,
+                                target,
+                                1,
+                                2.2,
+                                0.65,
+                                now,
+                            );
                             if d <= 3.2 && set_single_block(host, "minecraft:overworld", cpos, replant) {
                                 inv_add_item(&mut data.inventory, drop_item, qty);
                                 let _ = VILLAGER_DATA.set(host, holder, data);
                             }
+                        } else {
+                            clear_nav_target(&self.active_nav_targets, host, wid);
                         }
                     }
                     Chore::Chop => {
-                        let mut found = None;
-                        'scan_log: for dy in 0..=3 {
-                            for dx in -7..=7 {
-                                for dz in -7..=7 {
+                        let mut best: Option<([i32; 3], String, i32)> = None;
+                        for dy in -1..=4 {
+                            for dx in -10..=10 {
+                                for dz in -10..=10 {
                                     let p = [bx + dx, by + dy, bz + dz];
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    if best.as_ref().is_some_and(|b| d2 >= b.2) {
+                                        continue;
+                                    }
                                     let blk = host.block(p);
                                     if is_log_block(&blk) {
-                                        found = Some((p, blk));
-                                        break 'scan_log;
+                                        best = Some((p, blk, d2));
                                     }
                                 }
                             }
                         }
-                        if let Some((lpos, log_id)) = found {
-                            let target = [lpos[0] as f64 + 0.5, lpos[1] as f64, lpos[2] as f64 + 0.5];
-                            let d = step_villager_towards(host, wid, target, 2.2);
-                            if d <= 3.6 && set_single_block(host, "minecraft:overworld", lpos, "minecraft:air") {
+                        if let Some((lpos, log_id, _)) = best {
+                            let walk_to = [lpos[0] as f64 + 0.5, wpos[1], lpos[2] as f64 + 0.5];
+                            let look = [lpos[0] as f64 + 0.5, lpos[1] as f64 + 0.5, lpos[2] as f64 + 0.5];
+                            let d = set_nav_target(
+                                &self.active_nav_targets,
+                                host,
+                                wid,
+                                walk_to,
+                                look,
+                                1,
+                                2.4,
+                                0.68,
+                                now,
+                            );
+                            let full_d = dist_sq(wpos, look).sqrt();
+                            if (d <= 3.4 || full_d <= 4.2)
+                                && set_single_block(host, "minecraft:overworld", lpos, "minecraft:air")
+                            {
                                 inv_add_item(&mut data.inventory, &log_id, 1);
                                 let _ = VILLAGER_DATA.set(host, holder, data);
                             }
+                        } else {
+                            clear_nav_target(&self.active_nav_targets, host, wid);
                         }
                     }
                     Chore::Hunt => {
@@ -2571,7 +2727,18 @@ impl Hooks for McaMod {
                             }
                         }
                         if let Some((aid, akind, apos, _)) = best {
-                            let d = step_villager_towards(host, wid, apos, 2.2);
+                            let look = [apos[0], apos[1] + 0.8, apos[2]];
+                            let d = set_nav_target(
+                                &self.active_nav_targets,
+                                host,
+                                wid,
+                                apos,
+                                look,
+                                1,
+                                2.2,
+                                0.72,
+                                now,
+                            );
                             if d <= 3.5 {
                                 let dmg = weapon_damage(inv_best_weapon(&data.inventory));
                                 let new_hp = read_entity_health(host, aid) - dmg;
@@ -2584,29 +2751,45 @@ impl Hooks for McaMod {
                                     if let Ok(mut mobs) = self.tracked_mobs.write() {
                                         mobs.remove(&aid);
                                     }
+                                    clear_nav_target(&self.active_nav_targets, host, wid);
                                 } else {
                                     let _ = host.set_mob_health("minecraft:overworld", aid, new_hp);
                                 }
                             }
+                        } else {
+                            clear_nav_target(&self.active_nav_targets, host, wid);
                         }
                     }
                     Chore::Fish => {
-                        let mut water = None;
-                        'scan_water: for dy in -2..=1 {
-                            for dx in -8..=8 {
-                                for dz in -8..=8 {
+                        let mut best_water: Option<([i32; 3], i32)> = None;
+                        for dy in -2..=1 {
+                            for dx in -10..=10 {
+                                for dz in -10..=10 {
                                     let p = [bx + dx, by + dy, bz + dz];
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    if best_water.is_some_and(|b| d2 >= b.1) {
+                                        continue;
+                                    }
                                     if host.block(p) == "minecraft:water" {
-                                        water = Some(p);
-                                        break 'scan_water;
+                                        best_water = Some((p, d2));
                                     }
                                 }
                             }
                         }
-                        if let Some(wblk) = water {
+                        if let Some((wblk, _)) = best_water {
                             let target = [wblk[0] as f64 + 0.5, wblk[1] as f64 + 1.0, wblk[2] as f64 + 0.5];
-                            let d = step_villager_towards(host, wid, target, 2.5);
-                            if d <= 4.5 && now % 90 == 0 {
+                            let d = set_nav_target(
+                                &self.active_nav_targets,
+                                host,
+                                wid,
+                                target,
+                                target,
+                                2,
+                                3.0,
+                                0.62,
+                                now,
+                            );
+                            if d <= 4.8 && now % 90 == 0 {
                                 let mut rng = Rng64::new(self.next_seed(now ^ wid as u64));
                                 let catch = roll_fishing_catch(&mut rng);
                                 inv_add_item(&mut data.inventory, catch, 1);
@@ -3499,6 +3682,7 @@ impl Hooks for McaMod {
                 let vname = data.name.clone();
                 let _ = VILLAGER_DATA.set(host, holder, data.clone());
                 self.sync_tracking_sets(eid, &data);
+                clear_nav_target(&self.active_nav_targets, host, eid);
                 host.tell(
                     player_id,
                     Text::literal(format!(
@@ -3529,6 +3713,7 @@ impl Hooks for McaMod {
                 let vname = data.name.clone();
                 let _ = VILLAGER_DATA.set(host, holder, data.clone());
                 self.sync_tracking_sets(eid, &data);
+                clear_nav_target(&self.active_nav_targets, host, eid);
                 host.tell(
                     player_id,
                     Text::literal(format!("[MCA] Modo Guardia de {vname}: {state_str}.")),
