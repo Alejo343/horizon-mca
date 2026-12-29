@@ -449,7 +449,7 @@ impl VillagerData {
             hair_sides: pick_opt(&catalog.hair_layers.sides, 0.70, &mut rng),
             hair_top: pick_opt(&catalog.hair_layers.top, 0.90, &mut rng),
             hair_overlay: pick_opt(&catalog.hair_layers.overlay, 0.25, &mut rng),
-            eye_style: (rng.next_u64() % 6) as u8,
+            eye_style: (rng.next_u64() % 11) as u8,
         };
 
         Self {
@@ -494,6 +494,82 @@ impl VillagerData {
         entry.hearts
     }
 
+    /// Genera un perfil determinista de respaldo en cliente mientras llega `VillagerSnapshot`.
+    pub fn fallback_for_entity(entity_id: u32, kind: &str) -> Self {
+        let gender = match kind {
+            "mca:male_villager" => Gender::Male,
+            "mca:female_villager" => Gender::Female,
+            _ => {
+                if (entity_id & 1) == 0 {
+                    Gender::Male
+                } else {
+                    Gender::Female
+                }
+            }
+        };
+        let catalog = McaCatalog::new();
+        Self::generate((entity_id as u64).wrapping_mul(0x517C_C1B7_2722_0A95), gender, "minecraft:none", &catalog)
+    }
+
+    /// Indica si este aldeano usa brazos delgados (`slim`, 3 px) o clásicos (`wide`, 4 px).
+    pub fn is_slim(&self) -> bool {
+        self.gender == Gender::Female
+    }
+
+    /// Sprite base de piel en el atlas de Horizon (`assets/mca/textures/entity/mca/skin/...`).
+    pub fn skin_sprite(&self) -> String {
+        let variant = ((self.genetics.melanin * 5.0) as u8).min(4);
+        match self.gender {
+            Gender::Female => format!("mca:entity/mca/skin/female/{variant}"),
+            Gender::Male => format!("mca:entity/mca/skin/male/{variant}_classic"),
+        }
+    }
+
+    /// Sprite de cara/ojos (con soporte de parpadeo `blink`).
+    pub fn face_sprite(&self, blinking: bool) -> String {
+        if blinking {
+            "mca:entity/mca/face/normal/blink".to_owned()
+        } else {
+            format!("mca:entity/mca/face/normal/{}", self.appearance.eye_style % 11)
+        }
+    }
+
+    /// Sprite de ropa en el atlas de Horizon.
+    pub fn clothing_sprite(&self) -> String {
+        if self.appearance.clothing.is_empty() {
+            return match self.gender {
+                Gender::Male => "mca:entity/mca/clothing/normal/male/none/0".to_owned(),
+                Gender::Female => "mca:entity/mca/clothing/normal/female/none/0".to_owned(),
+            };
+        }
+        skin_path_to_sprite(&self.appearance.clothing)
+    }
+
+    /// Lista ordenada de sprites de capas de cabello (respaldo a `hair/{male,female}/N` si no hay capas).
+    pub fn hair_sprites(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(5);
+        for opt in [
+            &self.appearance.hair_back,
+            &self.appearance.hair_sides,
+            &self.appearance.hair_top,
+            &self.appearance.hair_bangs,
+            &self.appearance.hair_overlay,
+        ] {
+            if let Some(p) = opt {
+                out.push(skin_path_to_sprite(p));
+            }
+        }
+        if out.is_empty() {
+            let idx = ((self.genetics.eumelanin * 24.0) as u32) % 24;
+            let folder = match self.gender {
+                Gender::Male => "male",
+                Gender::Female => "female",
+            };
+            out.push(format!("mca:entity/mca/hair/{folder}/{idx}"));
+        }
+        out
+    }
+
     /// Formatea una ficha clara para mostrar en chat (`/mca inspect` o clic derecho en Fase 2).
     pub fn format_summary(&self, viewer_uuid_hex: Option<&str>) -> Vec<String> {
         let traits_str = if self.traits.is_empty() {
@@ -532,9 +608,39 @@ impl VillagerData {
     }
 }
 
+/// Convierte una ruta MCA (`mca:skins/clothing/normal/female/none/0.png`) a su sprite en Horizon
+/// (`mca:entity/mca/clothing/normal/female/none/0`), normalizando variantes burnt/zombie a normal.
+pub fn skin_path_to_sprite(path: &str) -> String {
+    let stripped = path
+        .strip_prefix("mca:skins/")
+        .or_else(|| path.strip_prefix("skins/"))
+        .unwrap_or(path);
+    let stripped = stripped.strip_suffix(".png").unwrap_or(stripped);
+    let normalized = stripped
+        .replace("clothing/burnt/", "clothing/normal/")
+        .replace("clothing/zombie/", "clothing/normal/");
+    format!("mca:entity/mca/{normalized}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_mca_skin_paths_to_horizon_entity_sprites() {
+        assert_eq!(
+            skin_path_to_sprite("mca:skins/clothing/normal/female/none/0.png"),
+            "mca:entity/mca/clothing/normal/female/none/0"
+        );
+        assert_eq!(
+            skin_path_to_sprite("mca:skins/layered_hair/back/12.png"),
+            "mca:entity/mca/layered_hair/back/12"
+        );
+        assert_eq!(
+            skin_path_to_sprite("mca:skins/clothing/burnt/male/farmer/1.png"),
+            "mca:entity/mca/clothing/normal/male/farmer/1"
+        );
+    }
 
     #[test]
     fn generates_and_roundtrips_villager_data() {

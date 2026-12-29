@@ -15,7 +15,7 @@ pub const MOD_ID: &str = "mca";
 /// Versión actual del port.
 pub const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Versión de protocolo de red interna de MCA sobre `horizon:mod_net`.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Canal Cliente -> Servidor sobre `horizon:mod_net`.
 pub const CHANNEL_C2S: &str = "mca:c2s";
@@ -36,11 +36,13 @@ pub fn uuid_hex(uuid: u128) -> String {
 pub enum ServerToClient {
     /// Solicitud de verificación de conectividad cliente-servidor.
     Ping { nonce: u64, server_version: String },
-    /// Instantánea de un aldeano al interactuar con él (base para Fase 3/4).
+    /// Instantánea de un aldeano al entrar en rango o interactuar con él.
     VillagerSnapshot {
         entity_id: u32,
         villager: VillagerData,
     },
+    /// Notificación de que el cliente dejó de rastrear a un aldeano.
+    VillagerUntrack { entity_id: u32 },
 }
 
 /// Mensajes enviados del cliente al servidor sobre `mca:c2s`.

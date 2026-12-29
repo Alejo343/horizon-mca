@@ -1,11 +1,13 @@
 //! Punto de entrada del Native Trait Mod `mca` para Horizon 26.3.
 //!
-//! Fase 2 (Núcleo de Aldeanos MCA en Servidor):
+//! Fase 3 (Renderizado Humanoide en Cliente + Núcleo de Aldeanos en Servidor):
 //! - `AttachmentType<VillagerData>` en `Holder::Entity` con persistencia NBT y `sync: true`.
+//! - Sincronización inmediata al entrar en rango (`player_start_tracking` / `player_stop_tracking`).
+//! - Renderizado humanoide 64x64 (`mob_submit`) con piel, ojos/parpadeo, ropa y capas de pelo.
 //! - Recarga de catálogos JSON (`mca_names`, `skins/clothing`, `hair_layers`, `gifts`, `dialogues`).
-//! - Inicialización automática de aldeanos MCA (`mca:male_villager`, `mca:female_villager` y `minecraft:villager`).
-//! - Interacción por clic derecho (ficha en chat + snapshot al cliente; sostener esmeralda abre comercio vanilla).
 //! - Comandos `/mca version | ping | stats | spawn [male|female] | inspect | set-hearts <n>`.
+
+mod renderer;
 
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -13,9 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use horizon_client::mod_api::{
     AddServerReloadListenersEvent, AttachmentCodec, AttachmentError, AttachmentType, Compound,
-    EntityJoinLevelEvent, Flow, Holder, Hooks, Host, InteractEntityEvent, NativeCommand,
-    NativeReloadListener, NetFromClientEvent, NetFromServerEvent, PerformCommandEvent,
-    PlayerLoggedInEvent, RegisterCommandsEvent, ServerReloadListenerApplyEvent, Tag, Text,
+    EntityJoinLevelEvent, Flow, Holder, Hooks, Host, InteractEntityEvent, MobSubmitEvent,
+    NativeCommand, NativeReloadListener, NetFromClientEvent, NetFromServerEvent,
+    PerformCommandEvent, PlayerLoggedInEvent, PlayerStartTrackingEvent, PlayerStopTrackingEvent,
+    RegisterCommandsEvent, ServerReloadListenerApplyEvent, Tag, Text,
 };
 use mca_core::catalog::{McaCatalog, Rng64};
 use mca_core::villager::{Gender, VillagerData};
@@ -194,6 +197,62 @@ impl Hooks for McaMod {
         Flow::Continue
     }
 
+    fn player_start_tracking(
+        &self,
+        host: &mut dyn Host,
+        event: &mut PlayerStartTrackingEvent<'_>,
+    ) {
+        if !is_mca_villager_kind(event.kind) {
+            return;
+        }
+        let Some(data) =
+            self.ensure_villager_data(host, event.entity, event.kind, event.uuid as u64)
+        else {
+            return;
+        };
+        let snapshot = ServerToClient::VillagerSnapshot {
+            entity_id: event.entity,
+            villager: data,
+        };
+        if let Ok(bytes) = encode_message(&snapshot) {
+            let _ = host.net_send_to_player(event.player, CHANNEL_S2C, &bytes);
+        }
+    }
+
+    fn player_stop_tracking(
+        &self,
+        host: &mut dyn Host,
+        event: &mut PlayerStopTrackingEvent<'_>,
+    ) {
+        if !is_mca_villager_kind(event.kind) {
+            return;
+        }
+        let msg = ServerToClient::VillagerUntrack {
+            entity_id: event.entity,
+        };
+        if let Ok(bytes) = encode_message(&msg) {
+            let _ = host.net_send_to_player(event.player, CHANNEL_S2C, &bytes);
+        }
+    }
+
+    fn mob_submit(&self, host: &dyn Host, event: &mut MobSubmitEvent<'_>) -> Flow {
+        if !is_mca_villager_kind(event.mob.kind) {
+            return Flow::Continue;
+        }
+        let data = self
+            .client_villagers
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&event.mob.id).cloned())
+            .unwrap_or_else(|| VillagerData::fallback_for_entity(event.mob.id, event.mob.kind));
+
+        if renderer::render_villager(host, event.mob, event.draw, &data) {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
     fn interact_entity(
         &self,
         host: &mut dyn Host,
@@ -252,7 +311,10 @@ impl Hooks for McaMod {
         event.commands.push(NativeCommand::new("mca version"));
         event.commands.push(NativeCommand::new("mca ping"));
         event.commands.push(NativeCommand::new("mca stats"));
-        event.commands.push(NativeCommand::new("mca spawn [<gender:word>]"));
+        event.commands.push(NativeCommand::new("mca spawn"));
+        event
+            .commands
+            .push(NativeCommand::new("mca spawn <gender:word>"));
         event.commands.push(NativeCommand::new("mca inspect"));
         event
             .commands
@@ -487,6 +549,11 @@ impl Hooks for McaMod {
             } => {
                 if let Ok(mut cache) = self.client_villagers.write() {
                     cache.insert(entity_id, villager);
+                }
+            }
+            ServerToClient::VillagerUntrack { entity_id } => {
+                if let Ok(mut cache) = self.client_villagers.write() {
+                    cache.remove(&entity_id);
                 }
             }
         }

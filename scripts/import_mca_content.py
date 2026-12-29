@@ -242,9 +242,16 @@ def import_content(upstream_root: Path, out_content: Path) -> None:
 
     counts: dict[str, int] = {}
 
-    # 1. Copiar assets compatibles (excluimos shaders post-procesado Java).
-    for folder in ["api", "blockstates", "lang", "models", "particles", "skins", "sounds", "textures"]:
+    # 1. Copiar assets compatibles (excluimos shaders post-procesado Java y movemos skins útiles
+    #    a `assets/mca/textures/entity/mca/` para que el atlas de Horizon los cargue como sprites
+    #    `"mca:entity/mca/..."` en `draw_model_part`).
+    for folder in ["api", "blockstates", "lang", "models", "particles", "sounds", "textures"]:
         counts[f"assets/{folder}"] = copy_tree(src_assets / folder, dst_assets / folder)
+    entity_mca_dst = dst_assets / "textures" / "entity" / "mca"
+    mirrored_skins = 0
+    for sub in ["skin", "face/normal", "hair", "layered_hair", "clothing/normal"]:
+        mirrored_skins += copy_tree(src_assets / "skins" / sub, entity_mca_dst / sub)
+    counts["assets/entity_mca_skins"] = mirrored_skins
     if (src_assets / "sounds.json").exists():
         shutil.copy2(src_assets / "sounds.json", dst_assets / "sounds.json")
         counts["assets/sounds.json"] = 1
