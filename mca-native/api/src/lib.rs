@@ -224,8 +224,10 @@ struct McaMod {
     pending_inv_opens: Mutex<Vec<PendingInventoryOpen>>,
     /// Sesiones activas de menú de inventario de aldeano (`player_uuid -> ActiveInventoryMenu`).
     active_inv_menus: RwLock<HashMap<u128, ActiveInventoryMenu>>,
-    /// Cola diferida 1 tick para abrir el menú cofre de Plano de Aldea en Starling (Android).
-    pending_bp_opens: Mutex<Vec<u128>>,
+    /// Cola diferida 1 tick para abrir el Plano de Aldea (`mca:blueprint`, `true`) o Registro Civil (`false`).
+    /// Horizon intercambia al jugador fuera de `server_players` durante `use_item`, por lo que `net_send_to_player`
+    /// y `open_menu` deben ejecutarse en `tick()`.
+    pending_bp_opens: Mutex<Vec<(u128, bool)>>,
     /// Ventana activa del menú cofre de Plano de Aldea en Starling (`player_uuid -> window_id`).
     active_bp_menus: RwLock<HashMap<u128, i32>>,
     /// Ventana temporal para abrir el comercio vanilla al pulsar `Comerciar`.
@@ -2335,36 +2337,19 @@ impl Hooks for McaMod {
 
         match item_id {
             "mca:blueprint" => {
-                let is_native = self
-                    .native_clients
-                    .read()
-                    .ok()
-                    .is_some_and(|set| set.contains(&player.uuid));
-                if is_native {
-                    self.handle_blueprint_action(host, player.uuid, "open", false);
-                } else if let Ok(mut q) = self.pending_bp_opens.lock() {
-                    q.push(player.uuid);
+                if let Ok(mut q) = self.pending_bp_opens.lock()
+                    && !q.iter().any(|&(u, is_bp)| u == player.uuid && is_bp)
+                {
+                    q.push((player.uuid, true));
                 }
                 Flow::Cancel
             }
             "mca:civil_registry" => {
-                let bpos = [
-                    player.position[0].floor() as i32,
-                    player.position[1].floor() as i32,
-                    player.position[2].floor() as i32,
-                ];
-                let mut vm = load_village_manager(host);
-                let village = vm.get_or_create_near(bpos, self.next_seed(player.uuid as u64));
-                self.sync_loaded_villagers_into_village(host, village);
-                let adv = BTreeSet::new();
-                let bp = {
-                    let Ok(cat) = self.catalog.read() else {
-                        return Flow::Cancel;
-                    };
-                    build_blueprint_summary(village, &viewer, &cat.rank_tasks, &adv)
-                };
-                save_village_manager(host, vm);
-                self.tell_village_full_report(host, player.uuid, &bp);
+                if let Ok(mut q) = self.pending_bp_opens.lock()
+                    && !q.iter().any(|&(u, is_bp)| u == player.uuid && !is_bp)
+                {
+                    q.push((player.uuid, false));
+                }
                 Flow::Cancel
             }
             "mca:family_tree" => {
@@ -2805,8 +2790,8 @@ impl Hooks for McaMod {
             }
         }
 
-        // 1C. Abrir menús cofre de Plano de Aldea diferidos (Starling Android)
-        let bp_reqs: Vec<u128> = {
+        // 1C. Abrir Plano de Aldea (`mca:blueprint`) o Registro Civil (`mca:civil_registry`) diferidos 1 tick
+        let bp_reqs: Vec<(u128, bool)> = {
             if let Ok(mut q) = self.pending_bp_opens.lock() {
                 if q.is_empty() {
                     Vec::new()
@@ -2817,7 +2802,18 @@ impl Hooks for McaMod {
                 Vec::new()
             }
         };
-        for pu in bp_reqs {
+        for (pu, is_blueprint) in bp_reqs {
+            if is_blueprint {
+                let is_native = self
+                    .native_clients
+                    .read()
+                    .ok()
+                    .is_some_and(|set| set.contains(&pu));
+                if is_native {
+                    self.handle_blueprint_action(host, pu, "open", false);
+                    continue;
+                }
+            }
             let ppos = host
                 .server_players()
                 .into_iter()
@@ -2841,6 +2837,10 @@ impl Hooks for McaMod {
                 build_blueprint_summary(village, &viewer, &cat.rank_tasks, &adv)
             };
             save_village_manager(host, vm);
+            if !is_blueprint {
+                self.tell_village_full_report(host, pu, &bp);
+                continue;
+            }
             let title = format!("Plano: {} ({})", bp.village_name, bp.rank.label_es());
             let items = build_starling_blueprint_items(&bp);
             if let Some(window) = host.open_menu(pu, 3, Text::literal(title), items)
