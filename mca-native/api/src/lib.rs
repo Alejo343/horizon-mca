@@ -436,19 +436,17 @@ fn read_entity_health(host: &mut dyn Host, entity_id: u32) -> f32 {
 }
 
 fn set_single_block(host: &mut dyn Host, dim: &str, pos: [i32; 3], block_state: &str) -> bool {
-    let edit = NativeBlockEdit {
-        palette: vec![block_state.to_owned()],
-        filters: Vec::new(),
-        runs: vec![NativeBlockRun {
-            x: pos[0],
-            y: pos[1],
-            z: pos[2],
-            height: 1,
-            surface: None,
-            block: 0,
-            only: None,
-        }],
-    };
+    let mut edit = NativeBlockEdit::default();
+    edit.palette.push(block_state.to_owned());
+    edit.runs.push(NativeBlockRun {
+        x: pos[0],
+        y: pos[1],
+        z: pos[2],
+        height: 1,
+        surface: None,
+        block: 0,
+        only: None,
+    });
     host.edit_blocks(dim, &edit).is_ok()
 }
 
