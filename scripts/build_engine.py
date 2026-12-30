@@ -44,9 +44,18 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
         lines.append(line.rstrip("\r\n"))
     rc = proc.wait()
     if rc != 0:
-        err_lines = [l for l in lines if "error" in l.lower() or "-->" in l][:20]
-        for l in err_lines:
-            print(f"::error::{l}", flush=True)
+        blocks: list[str] = []
+        i = 0
+        while i < len(lines) and len(blocks) < 8:
+            s = lines[i].lstrip()
+            if s.startswith("error[") or s.startswith("error:"):
+                chunk = " | ".join(x.strip() for x in lines[i : i + 5] if x.strip())
+                blocks.append(chunk)
+                i += 5
+            else:
+                i += 1
+        for b in blocks:
+            print(f"::error::{b}", flush=True)
         raise subprocess.CalledProcessError(rc, cmd)
 
 
