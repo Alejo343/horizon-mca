@@ -3801,7 +3801,7 @@ impl Hooks for McaMod {
                     stale_reapers.push(rid);
                     continue;
                 };
-                let hp = read_mob_health(host, rid).unwrap_or(REAPER_MAX_HEALTH);
+                let hp = read_entity_health(host, rid);
                 if hp <= 0.0 {
                     stale_reapers.push(rid);
                     continue;
