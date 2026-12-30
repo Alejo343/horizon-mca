@@ -2826,7 +2826,7 @@ impl Hooks for McaMod {
     }
 
     fn block_place(&self, host: &mut dyn Host, event: &mut BlockPlaceEvent<'_>) -> Flow {
-        let item_id = event.stack.item.as_ref();
+        let item_id: &str = &*event.stack.item;
         if is_tombstone_block(item_id) {
             let mut gm = load_graveyard_manager(host);
             gm.register_tombstone(event.pos, item_id.to_owned());
@@ -2847,7 +2847,7 @@ impl Hooks for McaMod {
             return Flow::Continue;
         };
         let clicked = host.block(event.pos);
-        let held = event.stack.item.as_ref();
+        let held: &str = &*event.stack.item;
 
         // 1. Ritual oficial de invocación de La Parca (`ReaperSpawner.java`): encender bloque de esmeralda
         if clicked == "minecraft:emerald_block"
@@ -2987,7 +2987,7 @@ impl Hooks for McaMod {
                         stacks
                             .iter()
                             .take(9)
-                            .any(|s| s.as_ref().is_some_and(|st| st.item.as_ref() == "mca:scythe"))
+                            .any(|s| s.as_ref().is_some_and(|st| &*st.item == "mca:scythe"))
                     })
                 {
                     let mut pf = load_player_family(host, att_uuid);

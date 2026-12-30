@@ -33,7 +33,21 @@ TARGETS = {
 
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
     print(f"+ {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, cwd=cwd, env=env, check=True)
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        lines.append(line.rstrip("\r\n"))
+    rc = proc.wait()
+    if rc != 0:
+        err_lines = [l for l in lines if "error" in l.lower() or "-->" in l][:20]
+        for l in err_lines:
+            print(f"::error::{l}", flush=True)
+        raise subprocess.CalledProcessError(rc, cmd)
 
 
 def ensure_checkout(work_dir: Path, repo: str, rev: str) -> None:
