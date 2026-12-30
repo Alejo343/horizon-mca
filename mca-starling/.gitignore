@@ -1,0 +1,7 @@
+/.sunrise/
+/target/
+/dist/
+/assets/
+/data/
+/src/core/
+/src/ui.rs

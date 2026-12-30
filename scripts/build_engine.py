@@ -103,6 +103,17 @@ def stage_native_mod(repo_root: Path, horizon_dir: Path, no_default_features: bo
     api_toml = re.sub(r"^horizon-client\s*=.*$", hc_dep, api_toml, flags=re.MULTILINE)
     api_toml_path.write_text(api_toml, encoding="utf-8")
 
+    # En el servidor (`--mode server`), permitir enviar `horizon:mod_net` a cualquier cliente
+    # conectado (incluido Starling Android / Sunrise 26.3 cuyo brand es "sunrise", no "horizon").
+    if no_default_features:
+        native_net_rs = horizon_dir / "crates" / "horizon-client" / "src" / "game" / "native_net.rs"
+        if native_net_rs.exists():
+            nn_txt = native_net_rs.read_text(encoding="utf-8")
+            old_filter = '.find(|g| g.placed && g.uuid == player && g.brand == "horizon")'
+            new_filter = ".find(|g| g.placed && g.uuid == player)"
+            if old_filter in nn_txt:
+                native_net_rs.write_text(nn_txt.replace(old_filter, new_filter, 1), encoding="utf-8")
+
     # Generar crate binario mínimo tomando el `main.rs` exacto del commit base
     # (preserva el allocator y el marcador MOD_API_LEVEL de 9f42064 y 280c0ed).
     bin_dir = stage / "horizon-mca-bin"
