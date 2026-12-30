@@ -14,7 +14,7 @@ use mca_core::chores::Chore;
 use mca_core::family::{FamilyTreeSummary, MoveState};
 use mca_core::interaction::{Analysis, DialoguePromptData};
 use mca_core::village::{BlueprintSummary, Rank};
-use mca_core::villager::{AgeStage, RelationshipState, VillagerData};
+use mca_core::villager::{AgeStage, Gender, RelationshipState, VillagerData};
 
 /// Identificador propietario de la pantalla modal en Horizon (`host.mod_screen_open`).
 pub const MOD_SCREEN_ID: &str = "mca";
@@ -38,6 +38,15 @@ pub enum ScreenPage {
     Dialogue,
     FamilyTree,
     Blueprint,
+    Destiny,
+}
+
+/// Estado para `DestinyScreen` (`OpenDestiny`).
+#[derive(Clone, Debug)]
+pub struct DestinyUiState {
+    pub player_name: String,
+    pub gender: Gender,
+    pub village_name: Option<String>,
 }
 
 /// Estado en cliente de `InteractScreen` y `BlueprintScreen`.
@@ -61,6 +70,7 @@ pub struct InteractUiState {
     pub family_tree: Option<FamilyTreeSummary>,
     pub blueprint: Option<BlueprintSummary>,
     pub blueprint_tab: u8,
+    pub destiny: Option<DestinyUiState>,
     pub last_speech: Option<String>,
     pub last_delta: Option<(i32, bool)>,
     pub last_analysis: Option<Analysis>,
@@ -364,6 +374,36 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                 });
             }
         }
+        ScreenPage::Destiny => {
+            let cx = rx + rw * 0.5;
+            let cy = ry + _rh * 0.5;
+            let bw_d = 180.0;
+            let bx = (cx - bw_d * 0.5).floor();
+            let gender_lbl = match state.destiny.as_ref().map(|d| d.gender) {
+                Some(Gender::Female) => "Genero: Mujer (clic para cambiar)",
+                _ => "Genero: Hombre (clic para cambiar)",
+            };
+            let has_village = state
+                .destiny
+                .as_ref()
+                .and_then(|d| d.village_name.as_ref())
+                .is_some();
+            let btns = [
+                ("destiny.gender", gender_lbl, cy - 34.0, true),
+                ("destiny.village", "Empezar en la aldea", cy - 6.0, has_village),
+                ("destiny.somewhere", "Quedarse aqui (En algun lugar)", cy + 18.0, true),
+                ("destiny.cabin", "Explorador (+equipo inicial)", cy + 42.0, true),
+                ("close", "Decidir mas tarde", cy + 70.0, true),
+            ];
+            for (id, label, y, active) in btns {
+                out.push(McaButtonRect {
+                    id,
+                    label,
+                    rect: [bx, y, bw_d, 20.0],
+                    active,
+                });
+            }
+        }
     }
     out
 }
@@ -627,6 +667,48 @@ pub fn render_interact_screen(
             let nw = host.text_width(notice);
             host.text(batch, notice, [cx - nw * 0.5, by + panel_h - 14.0], 0x9EE8A8, true);
         }
+        return;
+    }
+
+    // Modo independiente `DestinyScreen` (`OpenDestiny`)
+    if state.page == ScreenPage::Destiny {
+        let cx = rx + rw * 0.5;
+        let cy = ry + rh * 0.5;
+        let panel_w = 248.0;
+        let panel_h = 198.0;
+        let bx = (cx - panel_w * 0.5).floor();
+        let by = (cy - panel_h * 0.5).floor();
+
+        host.fill(batch, [bx, by, panel_w, panel_h], 0xE60B_0E18);
+        host.fill(batch, [bx, by, panel_w, 1.0], 0xCCAA_88E8);
+        host.fill(batch, [bx, by + panel_h - 1.0, panel_w, 1.0], 0xCCAA_88E8);
+        host.fill(batch, [bx, by, 1.0, panel_h], 0xCCAA_88E8);
+        host.fill(batch, [bx + panel_w - 1.0, by, 1.0, panel_h], 0xCCAA_88E8);
+
+        let title = "Minecraft Comes Alive - Tu Destino";
+        let tw = host.text_width(title);
+        host.text(batch, title, [cx - tw * 0.5, by + 10.0], 0xFFD966, true);
+
+        let subtitle = if let Some(ref d) = state.destiny {
+            if let Some(ref vn) = d.village_name {
+                format!("¿Quien eres, {}? (Aldea cercana: {})", d.player_name, vn)
+            } else {
+                format!("¿Quien eres, {}? Elige tu comienzo:", d.player_name)
+            }
+        } else {
+            "¿Quien eres? Elige tu comienzo:".to_owned()
+        };
+        let sw = host.text_width(&subtitle);
+        host.text(batch, &subtitle, [cx - sw * 0.5, by + 26.0], 0xD8E0F8, true);
+
+        let buttons = build_buttons(screen.rect, state);
+        for btn in &buttons {
+            draw_vanilla_button(host, batch, btn, mouse);
+        }
+
+        let tip = "Puedes volver a abrir esta pantalla con /mca destiny";
+        let tip_w = host.text_width(tip);
+        host.text(batch, tip, [cx - tip_w * 0.5, by + panel_h - 13.0], 0x90A0B8, false);
         return;
     }
 
@@ -1039,6 +1121,23 @@ pub fn handle_click(
                     let act = btn.id.strip_prefix("bp.").unwrap_or("scan");
                     return Some(PendingClientAction::Send(ClientToServer::BlueprintAction {
                         action: act.to_owned(),
+                    }));
+                }
+                "destiny.gender" => {
+                    if let Some(ref mut d) = state.destiny {
+                        d.gender = match d.gender {
+                            Gender::Male => Gender::Female,
+                            Gender::Female => Gender::Male,
+                        };
+                    }
+                    return None;
+                }
+                "destiny.village" | "destiny.somewhere" | "destiny.cabin" => {
+                    let dest = btn.id.strip_prefix("destiny.").unwrap_or("somewhere").to_owned();
+                    let gender = state.destiny.as_ref().map(|d| d.gender).unwrap_or(Gender::Male);
+                    return Some(PendingClientAction::Send(ClientToServer::SelectDestiny {
+                        gender,
+                        destination: dest,
                     }));
                 }
                 "close" => {

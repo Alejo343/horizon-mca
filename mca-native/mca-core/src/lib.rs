@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod chores;
 pub mod eye_genetics;
 pub mod family;
+pub mod graveyard;
 pub mod interaction;
 pub mod palette;
 pub mod village;
@@ -25,7 +26,7 @@ pub const MOD_ID: &str = "mca";
 /// Versión actual del port.
 pub const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Versión de protocolo de red interna de MCA sobre `horizon:mod_net`.
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 
 /// Canal Cliente -> Servidor sobre `horizon:mod_net`.
 pub const CHANNEL_C2S: &str = "mca:c2s";
@@ -114,6 +115,12 @@ pub enum ServerToClient {
         summary: BlueprintSummary,
         notice: Option<String>,
     },
+    /// Abre la pantalla inicial `DestinyScreen` (`OpenDestinyGuiRequest`).
+    OpenDestiny {
+        player_name: String,
+        gender: Gender,
+        village_name: Option<String>,
+    },
 }
 
 /// Mensajes enviados del cliente al servidor sobre `mca:c2s`.
@@ -148,6 +155,11 @@ pub enum ClientToServer {
     RequestFamilyTree { entity_id: u32 },
     /// Acción desde `BlueprintScreen` (`"scan"`, `"tax_down"`, `"tax_up"`, `"collect"`).
     BlueprintAction { action: String },
+    /// Elección confirmada en `DestinyScreen` (`DestinyMessage`).
+    SelectDestiny {
+        gender: Gender,
+        destination: String,
+    },
     /// Notificación de cierre de `InteractScreen` (`InteractionCloseRequest`).
     CloseInteract { entity_id: u32 },
 }
@@ -217,6 +229,9 @@ pub enum McaCommand {
     VillageTax(u8),
     VillageCollect,
     VillageClear,
+    Destiny,
+    Graves,
+    SummonReaper,
     Help,
 }
 
@@ -299,6 +314,11 @@ pub fn parse_command(raw: &str) -> Option<McaCommand> {
             Some("clear") | Some("limpiar") | Some("reset") => Some(McaCommand::VillageClear),
             _ => Some(McaCommand::VillageInfo),
         },
+        Some("destiny") | Some("destino") => Some(McaCommand::Destiny),
+        Some("graves") | Some("graveyard") | Some("cementerio") | Some("lapidas") => {
+            Some(McaCommand::Graves)
+        }
+        Some("reaper") | Some("summon-reaper") | Some("parca") => Some(McaCommand::SummonReaper),
         Some("help") | None => Some(McaCommand::Help),
         Some(_) => Some(McaCommand::Help),
     }

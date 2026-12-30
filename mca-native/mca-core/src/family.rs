@@ -1,7 +1,7 @@
 //! Árbol genealógico (`FamilyTree.java` / `FamilyTreeNode.java`), estado de movimiento
 //! (`MoveState.java`), bebés heredables (`BabyItem.java`) y datos familiares del jugador.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -371,6 +371,21 @@ pub struct PlayerFamilyData {
     /// Bebés concebidos que el jugador lleva encima.
     #[serde(default)]
     pub babies: Vec<BabyRecord>,
+    /// Si el jugador ya eligió su Destino inicial (`DestinyScreen`).
+    #[serde(default)]
+    pub destiny_chosen: bool,
+    /// Género elegido por el jugador en `DestinyScreen`.
+    #[serde(default)]
+    pub destiny_gender: Gender,
+    /// Origen elegido en `DestinyScreen` (`"village"`, `"somewhere"`, `"cabin"`).
+    #[serde(default)]
+    pub destiny_origin: Option<String>,
+    /// Logros MCA completados por este jugador (p. ej. `"mca:adventure/grim_reaper"` para Monarca).
+    #[serde(default)]
+    pub completed_advancements: BTreeSet<String>,
+    /// Si la Guadaña (`mca:scythe`) del jugador tiene un alma absorbida lista para resurrección oscura.
+    #[serde(default)]
+    pub scythe_has_soul: bool,
 }
 
 impl PlayerFamilyData {

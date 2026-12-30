@@ -15,20 +15,21 @@
 mod renderer;
 mod ui;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use horizon_client::mod_api::{
-    AddServerReloadListenersEvent, AttachmentCodec, AttachmentError, AttachmentType, Compound,
-    EntityJoinLevelEvent, EntityLeaveLevelEvent, Flow, FrameEvent, Holder, Hooks, Host,
-    InteractEntityEvent, ItemStack, MenuClickedEvent, MenuClosedEvent, MobSubmitEvent,
-    NativeBlockEdit, NativeBlockRun, NativeCommand, NativeReloadListener, NetFromClientEvent,
-    NetFromServerEvent, ParticleOptions, ParticleType, PerformCommandEvent, PlayerLoggedInEvent,
-    PlayerLoggedOutEvent, PlayerStartTrackingEvent, PlayerStopTrackingEvent, RegisterCommandsEvent,
-    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent,
-    ServerReloadListenerApplyEvent, StackData, Tag, Text, TickEvent, UseItemEvent,
+    AddServerReloadListenersEvent, AttachmentCodec, AttachmentError, AttachmentType,
+    BlockPlaceEvent, Compound, EntityJoinLevelEvent, EntityLeaveLevelEvent, Flow, FrameEvent,
+    Holder, Hooks, Host, InteractEntityEvent, ItemStack, LivingDeathEvent, MenuClickedEvent,
+    MenuClosedEvent, MobSubmitEvent, NativeBlockEdit, NativeBlockRun, NativeBossBar, NativeCommand,
+    NativeReloadListener, NetFromClientEvent, NetFromServerEvent, ParticleOptions, ParticleType,
+    PerformCommandEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerStartTrackingEvent,
+    PlayerStopTrackingEvent, RegisterCommandsEvent, ScreenKeyPressedPreEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, ServerReloadListenerApplyEvent,
+    StackData, Tag, Text, TickEvent, UseItemEvent, UseItemOnEvent,
 };
 use mca_core::catalog::{McaCatalog, Rng64};
 use mca_core::chores::{
@@ -39,6 +40,11 @@ use mca_core::chores::{
 use mca_core::family::{
     AGE_STAGE_TICKS, BabyRecord, FamilyTree, MoveState, PROCREATION_COOLDOWN_TICKS,
     PlayerFamilyData, TWIN_BABY_CHANCE,
+};
+use mca_core::graveyard::{
+    ADVANCEMENT_GRIM_REAPER, GraveyardManager, REAPER_ATTACK_DAMAGE, REAPER_MAX_HEALTH,
+    ReaperAttackState, ReaperCombatState, ResurrectionTickEvent, is_reaper_night_time,
+    is_tombstone_block,
 };
 use mca_core::interaction::{
     DialoguePromptData, EvalContext, STARLING_CHEST_ACTIONS, StarlingSlotAction, give_gift,
@@ -56,7 +62,9 @@ use mca_core::{
     ServerToClient, decode_message, encode_message, parse_command, uuid_hex,
 };
 
-use crate::ui::{InteractUiState, KeyResult, MOD_SCREEN_ID, PendingClientAction, ScreenPage};
+use crate::ui::{
+    DestinyUiState, InteractUiState, KeyResult, MOD_SCREEN_ID, PendingClientAction, ScreenPage,
+};
 
 const LISTENER_NAMES: &str = "mca:names";
 const LISTENER_CLOTHING: &str = "mca:clothing";
@@ -157,6 +165,29 @@ pub static VILLAGE_MANAGER: AttachmentType<VillageManager> = AttachmentType {
     sync: false,
 };
 
+/// Gestor global de cementerios, lápidas y rituales de la Parca (`GraveyardManager.java`, `Holder::Level`).
+pub static GRAVEYARD_MANAGER: AttachmentType<GraveyardManager> = AttachmentType {
+    namespace: "mca",
+    name: "graveyard_manager",
+    default: GraveyardManager::default,
+    codec: Some(AttachmentCodec {
+        encode: |v| {
+            let json = serde_json::to_string(v).map_err(|_| AttachmentError::Encode)?;
+            Ok([("json".into(), Tag::String(json.as_str().into()))].into())
+        },
+        decode: |data: &Compound| match data.get(&"json".into()) {
+            Some(Tag::String(s)) => {
+                serde_json::from_str(&s.to_string_lossy()).map_err(|_| AttachmentError::Decode)
+            }
+            _ => Err(AttachmentError::Decode),
+        },
+    }),
+    copy_on_death: false,
+    sync: false,
+};
+
+const REAPER_BOSS_BAR_ID: u128 = 0x4D43_415F_5245_4150_4552_0000_0000_0001;
+
 pub fn hooks() -> Box<dyn Hooks> {
     Box::new(McaMod::default())
 }
@@ -230,6 +261,14 @@ struct McaMod {
     pending_bp_opens: Mutex<Vec<(u128, bool)>>,
     /// Ventana activa del menú cofre de Plano de Aldea en Starling (`player_uuid -> window_id`).
     active_bp_menus: RwLock<HashMap<u128, i32>>,
+    /// Cola diferida `(player_uuid, trigger_tick)` para abrir `DestinyScreen` (PC) o menú Destino (Starling).
+    pending_destiny_opens: Mutex<Vec<(u128, u64)>>,
+    /// Menú cofre activo de `Destiny` en Starling Android (`player_uuid -> (window_id, gender)`).
+    active_destiny_menus: RwLock<HashMap<u128, (i32, Gender)>>,
+    /// Instancias vivas del boss `mca:grim_reaper` (`entity_id -> ReaperCombatState`).
+    active_reapers: RwLock<HashMap<u32, ReaperCombatState>>,
+    /// Jugadores viendo actualmente la barra de boss púrpura de la Parca.
+    reaper_bar_viewers: RwLock<HashSet<u128>>,
     /// Ventana temporal para abrir el comercio vanilla al pulsar `Comerciar`.
     trade_armed: RwLock<HashMap<u128, (u32, Instant)>>,
     /// Aldeanos activos con `MoveState::Follow` (`entity_id -> target_player_uuid_hex`).
@@ -623,6 +662,37 @@ fn load_village_manager(host: &mut dyn Host) -> VillageManager {
 
 fn save_village_manager(host: &mut dyn Host, vm: VillageManager) {
     let _ = VILLAGE_MANAGER.set(host, Holder::Level, vm);
+}
+
+fn load_graveyard_manager(host: &dyn Host) -> GraveyardManager {
+    GRAVEYARD_MANAGER
+        .get_existing(host, Holder::Level)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_graveyard_manager(host: &mut dyn Host, gm: GraveyardManager) {
+    let _ = GRAVEYARD_MANAGER.set(host, Holder::Level, gm);
+}
+
+/// Construye el menú cofre de 3 filas de `Destiny` para Starling (Android).
+fn build_starling_destiny_items(gender: Gender, village_name: Option<&str>) -> Vec<Option<ItemStack>> {
+    let mut slots: Vec<Option<ItemStack>> = vec![None; 27];
+    let g_lbl = match gender {
+        Gender::Male => "Genero: Hombre (toca para cambiar)",
+        Gender::Female => "Genero: Mujer (toca para cambiar)",
+    };
+    slots[4] = Some(named_stack("mca:family_tree", g_lbl));
+    if let Some(vn) = village_name {
+        slots[11] = Some(named_stack("minecraft:emerald", &format!("Empezar en la aldea ({vn})")));
+    } else {
+        slots[11] = Some(named_stack("minecraft:gray_dye", "Aldea (aun no descubierta)"));
+    }
+    slots[13] = Some(named_stack("minecraft:compass", "Quedarse aqui (En algun lugar)"));
+    slots[15] = Some(named_stack("minecraft:wooden_axe", "Explorador (+equipo inicial)"));
+    slots[CHEST_CLOSE_SLOT] = Some(named_stack("minecraft:barrier", "Decidir mas tarde"));
+    slots
 }
 
 /// Construye el menú cofre de 3 filas del Plano de Aldea (`mca:blueprint`) para Starling (Android).
@@ -2202,7 +2272,7 @@ impl McaMod {
         let mut vm = load_village_manager(host);
         let village = vm.get_or_create_near(bpos, seed);
         self.sync_loaded_villagers_into_village(host, village);
-        let adv = BTreeSet::new();
+        let adv = load_player_family(host, player_uuid).completed_advancements;
         let rank = {
             let Ok(cat) = self.catalog.read() else {
                 return;
@@ -2317,6 +2387,220 @@ impl McaMod {
             }
         }
     }
+
+    fn open_destiny_for(&self, host: &mut dyn Host, player_uuid: u128) {
+        let Some(player) = host
+            .server_players()
+            .into_iter()
+            .find(|p| p.uuid == player_uuid)
+        else {
+            return;
+        };
+        let pf = load_player_family(host, player_uuid);
+        let vm = load_village_manager(host);
+        let village_name = vm.villages.values().next().map(|v| v.name.clone());
+        let is_native = self
+            .native_clients
+            .read()
+            .ok()
+            .is_some_and(|set| set.contains(&player_uuid));
+        if is_native {
+            let pkt = ServerToClient::OpenDestiny {
+                player_name: player.name,
+                gender: pf.destiny_gender,
+                village_name,
+            };
+            if let Ok(bytes) = encode_message(&pkt) {
+                let _ = host.net_send_to_player(player_uuid, CHANNEL_S2C, &bytes);
+            }
+        } else {
+            let items = build_starling_destiny_items(pf.destiny_gender, village_name.as_deref());
+            if let Some(window) = host.open_menu(
+                player_uuid,
+                3,
+                Text::literal("MCA: Elige tu Destino"),
+                items,
+            ) && let Ok(mut map) = self.active_destiny_menus.write()
+            {
+                map.insert(player_uuid, (window, pf.destiny_gender));
+            }
+        }
+    }
+
+    fn apply_destiny_choice(
+        &self,
+        host: &mut dyn Host,
+        player_uuid: u128,
+        gender: Gender,
+        destination: &str,
+    ) {
+        let Some(player) = host
+            .server_players()
+            .into_iter()
+            .find(|p| p.uuid == player_uuid)
+        else {
+            return;
+        };
+        let mut pf = load_player_family(host, player_uuid);
+        pf.destiny_chosen = true;
+        pf.destiny_gender = gender;
+        pf.destiny_origin = Some(destination.to_owned());
+        save_player_family(host, player_uuid, pf);
+
+        let mut tree = load_family_tree(host);
+        let p_node = tree.get_or_create_player(&uuid_hex(player_uuid), &player.name);
+        p_node.gender = gender;
+        save_family_tree(host, tree);
+
+        match destination {
+            "village" => {
+                let vm = load_village_manager(host);
+                if let Some(v) = vm.villages.values().next() {
+                    let _ = host.run_command(&format!(
+                        "tp {} {} {} {}",
+                        player.name,
+                        v.center[0],
+                        v.center[1] + 2,
+                        v.center[2]
+                    ));
+                    host.tell(
+                        player_uuid,
+                        Text::literal(format!(
+                            "[MCA] Destino elegido: comienzas tu historia en la aldea {}.",
+                            v.name
+                        )),
+                    );
+                } else {
+                    host.tell(
+                        player_uuid,
+                        Text::literal("[MCA] Destino guardado. Aún no hay aldeas registradas para teletransportarte."),
+                    );
+                }
+            }
+            "cabin" => {
+                let _ = host.run_command(&format!("give {} minecraft:wooden_axe 1", player.name));
+                let _ = host.run_command(&format!("give {} minecraft:bread 6", player.name));
+                let _ = host.run_command(&format!("give {} minecraft:torch 8", player.name));
+                host.tell(
+                    player_uuid,
+                    Text::literal(
+                        "[MCA] Destino elegido: Explorador. Recibiste hacha, antorchas y pan para fundar tu hogar.",
+                    ),
+                );
+            }
+            _ => {
+                host.tell(
+                    player_uuid,
+                    Text::literal("[MCA] Destino elegido: comienzas tu aventura aquí mismo."),
+                );
+            }
+        }
+    }
+
+    /// Réplica 1:1 de `ReaperSpawner.trySpawnReaper` (`ReaperSpawner.java` L103-195).
+    fn try_start_reaper_ritual(
+        &self,
+        host: &mut dyn Host,
+        player_uuid: u128,
+        altar_pos: [i32; 3],
+    ) -> bool {
+        if !is_reaper_night_time(host.day_time()) {
+            host.tell(
+                player_uuid,
+                Text::literal("[MCA] La Parca solo puede invocarse de noche (entre 13:000 y 23:000)."),
+            );
+            return false;
+        }
+        const HORIZONTALS: [(i32, i32); 4] = [(0, -3), (0, 3), (3, 0), (-3, 0)];
+        let ground_y = altar_pos[1] - 1;
+        let mut totems = Vec::new();
+        for (dx, dz) in HORIZONTALS {
+            let px = altar_pos[0] + dx;
+            let pz = altar_pos[2] + dz;
+            for h in 1..=20 {
+                let py = ground_y + h;
+                let blk = host.block([px, py, pz]);
+                if blk == "minecraft:obsidian" {
+                    continue;
+                }
+                if blk == "minecraft:fire"
+                    || blk == "minecraft:soul_fire"
+                    || blk == "mca:infernal_flame"
+                {
+                    if h - 1 >= 2 {
+                        totems.push([px, py, pz]);
+                    }
+                }
+                break;
+            }
+        }
+        if totems.len() < 3 {
+            host.tell(
+                player_uuid,
+                Text::literal(format!(
+                    "[MCA] Altar incompleto: necesitas al menos 3 pilares de obsidiana (>=2 bloques) encendidos a 3 bloques del bloque de esmeralda (detectados: {}).",
+                    totems.len()
+                )),
+            );
+            return false;
+        }
+
+        let mut gm = load_graveyard_manager(host);
+        if !gm.start_reaper_ritual(altar_pos, totems.clone()) {
+            return false;
+        }
+        save_graveyard_manager(host, gm);
+
+        // Transformar altar -> soul_soil + mca:infernal_flame arriba y en cada tótem
+        let mut edit = NativeBlockEdit::default();
+        edit.palette.push("minecraft:soul_soil".to_owned());
+        edit.palette.push("mca:infernal_flame".to_owned());
+        edit.runs.push(NativeBlockRun {
+            min: altar_pos,
+            max: altar_pos,
+            block: 0,
+        });
+        let fire_above = [altar_pos[0], altar_pos[1] + 1, altar_pos[2]];
+        edit.runs.push(NativeBlockRun {
+            min: fire_above,
+            max: fire_above,
+            block: 1,
+        });
+        for t in &totems {
+            edit.runs.push(NativeBlockRun {
+                min: *t,
+                max: *t,
+                block: 1,
+            });
+        }
+        let _ = host.edit_blocks("minecraft:overworld", &edit);
+
+        let _ = host.summon(
+            "minecraft:overworld",
+            "minecraft:lightning_bolt",
+            [altar_pos[0] as f64 + 0.5, altar_pos[1] as f64, altar_pos[2] as f64 + 0.5],
+            Compound::default(),
+        );
+        for p in host.server_players() {
+            host.tell(
+                p.uuid,
+                Text::literal("[MCA] ⚡ ¡El ritual oscuro ha comenzado! La Parca descenderá en 5 segundos..."),
+            );
+        }
+        true
+    }
+
+    fn clear_reaper_boss_bars(&self, host: &mut dyn Host) {
+        let viewers: Vec<u128> = self
+            .reaper_bar_viewers
+            .write()
+            .ok()
+            .map(|mut s| s.drain().collect())
+            .unwrap_or_default();
+        for pu in viewers {
+            let _ = host.boss_bar(pu, REAPER_BOSS_BAR_ID, None);
+        }
+    }
 }
 
 impl Hooks for McaMod {
@@ -2386,10 +2670,16 @@ impl Hooks for McaMod {
         // Garantizar genoma persistente del jugador para que sus hijos hereden de la misma genética.
         let mut pf = load_player_family(host, event.player);
         pf.ensure_genetics(event.player as u64);
+        let needs_destiny = !pf.destiny_chosen;
         save_player_family(host, event.player, pf);
 
+        if needs_destiny && let Ok(mut q) = self.pending_destiny_opens.lock() {
+            let now = self.server_ticks.load(Ordering::Relaxed);
+            q.push((event.player, now + 30));
+        }
+
         let msg = format!(
-            "[MCA] Bienvenido, {}! Horizon MCA v{} (Fase 6A: Aldeas, 26 Edificios, Rangos, Impuestos y Plano).",
+            "[MCA] Bienvenido, {}! Horizon MCA v{} (Fase 6B: Destino, Cementerio, Lápidas, Báculo y La Parca).",
             event.name, MOD_VERSION
         );
         host.tell(event.player, Text::literal(msg));
@@ -2420,6 +2710,14 @@ impl Hooks for McaMod {
         if let Ok(mut map) = self.active_bp_menus.write() {
             map.remove(&event.player);
         }
+        if let Ok(mut map) = self.active_destiny_menus.write() {
+            map.remove(&event.player);
+        }
+        if let Ok(mut set) = self.reaper_bar_viewers.write()
+            && set.remove(&event.player)
+        {
+            let _ = host.boss_bar(event.player, REAPER_BOSS_BAR_ID, None);
+        }
     }
 
     fn entity_join_level(
@@ -2433,6 +2731,10 @@ impl Hooks for McaMod {
                 ^ (event.pos[2].to_bits().rotate_left(29));
             let _ = self.ensure_villager_data(host, event.entity, event.kind, pos_mix);
             release_villager_from_interaction(host, event.entity);
+        } else if event.kind == "mca:grim_reaper" {
+            if let Ok(mut reapers) = self.active_reapers.write() {
+                reapers.entry(event.entity).or_default();
+            }
         } else if (is_guard_enemy(event.kind) || is_huntable_animal(event.kind))
             && let Ok(mut mobs) = self.tracked_mobs.write()
         {
@@ -2443,11 +2745,18 @@ impl Hooks for McaMod {
 
     fn entity_leave_level(
         &self,
-        _host: &mut dyn Host,
+        host: &mut dyn Host,
         event: &mut EntityLeaveLevelEvent<'_>,
     ) {
         if let Ok(mut loaded) = self.loaded_villagers.write() {
             loaded.remove(&event.entity);
+        }
+        if let Ok(mut reapers) = self.active_reapers.write()
+            && reapers.remove(&event.entity).is_some()
+            && reapers.is_empty()
+        {
+            drop(reapers);
+            self.clear_reaper_boss_bars(host);
         }
         if let Ok(mut mobs) = self.tracked_mobs.write() {
             mobs.remove(&event.entity);
@@ -2508,6 +2817,13 @@ impl Hooks for McaMod {
     }
 
     fn mob_submit(&self, host: &dyn Host, event: &mut MobSubmitEvent<'_>) -> Flow {
+        if event.mob.kind == "mca:grim_reaper" {
+            return if renderer::submit_grim_reaper(host, event.draw, event.mob) {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            };
+        }
         if !is_mca_villager_kind(event.mob.kind) {
             return Flow::Continue;
         }
@@ -2523,6 +2839,231 @@ impl Hooks for McaMod {
         } else {
             Flow::Continue
         }
+    }
+
+    fn block_place(&self, host: &mut dyn Host, event: &mut BlockPlaceEvent<'_>) -> Flow {
+        let item_id = event.stack.item.as_ref();
+        if is_tombstone_block(item_id) {
+            let mut gm = load_graveyard_manager(host);
+            gm.register_tombstone(event.pos, item_id.to_owned());
+            save_graveyard_manager(host, gm);
+            host.tell(
+                event.player,
+                Text::literal(format!(
+                    "[MCA] Lápida registrada en ({}, {}, {}). Los aldeanos fallecidos serán enterrados aquí.",
+                    event.pos[0], event.pos[1], event.pos[2]
+                )),
+            );
+        }
+        Flow::Continue
+    }
+
+    fn use_item_on(&self, host: &mut dyn Host, event: &mut UseItemOnEvent<'_>) -> Flow {
+        let Some(player) = host.acting_player() else {
+            return Flow::Continue;
+        };
+        let clicked = host.block(event.pos);
+        let held = event.stack.item.as_ref();
+
+        // 1. Ritual oficial de invocación de La Parca (`ReaperSpawner.java`): encender bloque de esmeralda
+        if clicked == "minecraft:emerald_block"
+            && matches!(held, "minecraft:flint_and_steel" | "minecraft:fire_charge")
+        {
+            if self.try_start_reaper_ritual(host, player.uuid, event.pos) {
+                return Flow::Cancel;
+            }
+            return Flow::Continue;
+        }
+
+        // 2. Interacción con lápidas (`#mca:tombstones`): Báculo de la Vida, Guadaña o leer epitafio
+        if is_tombstone_block(&clicked) {
+            let mut gm = load_graveyard_manager(host);
+            gm.register_tombstone(event.pos, clicked.clone());
+
+            if held == "mca:staff_of_life" {
+                match gm.start_resurrection(event.pos, true) {
+                    Ok(vname) => {
+                        save_graveyard_manager(host, gm);
+                        if player.game_mode != 1 {
+                            let _ = host.take_items("mca:staff_of_life", 1);
+                        }
+                        let _ = host.summon(
+                            "minecraft:overworld",
+                            "minecraft:lightning_bolt",
+                            [event.pos[0] as f64 + 0.5, event.pos[1] as f64, event.pos[2] as f64 + 0.5],
+                            Compound::default(),
+                        );
+                        host.tell(
+                            player.uuid,
+                            Text::literal(format!(
+                                "[MCA] ✨ El Báculo de la Vida ha iniciado la resurrección de {vname} (25 segundos)..."
+                            )),
+                        );
+                        return Flow::Cancel;
+                    }
+                    Err(msg) => {
+                        save_graveyard_manager(host, gm);
+                        host.tell(player.uuid, Text::literal(format!("[MCA] {msg}")));
+                        return Flow::Cancel;
+                    }
+                }
+            }
+
+            if held == "mca:scythe" {
+                let mut pf = load_player_family(host, player.uuid);
+                if pf.scythe_has_soul {
+                    match gm.start_resurrection(event.pos, false) {
+                        Ok(vname) => {
+                            pf.scythe_has_soul = false;
+                            save_player_family(host, player.uuid, pf);
+                            save_graveyard_manager(host, gm);
+                            let _ = host.summon(
+                                "minecraft:overworld",
+                                "minecraft:lightning_bolt",
+                                [event.pos[0] as f64 + 0.5, event.pos[1] as f64, event.pos[2] as f64 + 0.5],
+                                Compound::default(),
+                            );
+                            host.tell(
+                                player.uuid,
+                                Text::literal(format!(
+                                    "[MCA] 💀 La Guadaña libera un alma para resucitar a {vname} (25 segundos)..."
+                                )),
+                            );
+                            return Flow::Cancel;
+                        }
+                        Err(msg) => {
+                            save_graveyard_manager(host, gm);
+                            host.tell(player.uuid, Text::literal(format!("[MCA] {msg}")));
+                            return Flow::Cancel;
+                        }
+                    }
+                }
+            }
+
+            let info = match gm.get(event.pos).and_then(|g| g.occupant.as_ref()) {
+                Some(occ) => format!(
+                    "[MCA] 🪦 Aquí yace {} ({}). Usa el Báculo de la Vida (mca:staff_of_life) para revivirlo.",
+                    occ.name,
+                    occ.profession_label_es()
+                ),
+                None => "[MCA] 🪦 Lápida vacía (lista para enterrar aldeanos fallecidos).".to_owned(),
+            };
+            save_graveyard_manager(host, gm);
+            host.tell(player.uuid, Text::literal(info));
+            return Flow::Cancel;
+        }
+
+        Flow::Continue
+    }
+
+    fn living_death(&self, host: &mut dyn Host, event: &mut LivingDeathEvent<'_>) -> Flow {
+        // 1. Muerte de aldeano MCA: enterrar en lápida más cercana + cargar alma si murió por Guadaña
+        if is_mca_villager_kind(event.kind) {
+            if let Ok(Some(data)) = VILLAGER_DATA.get_existing(host, Holder::Entity(event.entity)) {
+                let pos = host
+                    .entity(event.entity)
+                    .and_then(|r| host.entity_position(r))
+                    .unwrap_or([0.0, 64.0, 0.0]);
+                let bpos = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+                let v_uuid = villager_uuid_hex(host, event.entity);
+
+                // Retirar residente fallecido de su aldea
+                let mut vm = load_village_manager(host);
+                if let Some(vid) = vm.find_nearest_id(bpos, VILLAGE_MERGE_RADIUS)
+                    && let Some(v) = vm.villages.get_mut(&vid)
+                {
+                    v.residents.remove(&v_uuid);
+                    save_village_manager(host, vm);
+                }
+
+                // Enterrar en la lápida libre más cercana (`GraveyardManager`)
+                let mut gm = load_graveyard_manager(host);
+                let buried_pos = gm.bury_nearest(bpos, v_uuid, data.clone());
+                if buried_pos.is_some() {
+                    save_graveyard_manager(host, gm);
+                }
+                let notice = match buried_pos {
+                    Some(gp) => format!(
+                        "[MCA] 🪦 {} ha fallecido y fue enterrado en la lápida ({}, {}, {}).",
+                        data.name, gp[0], gp[1], gp[2]
+                    ),
+                    None => format!(
+                        "[MCA] 🪦 {} ha fallecido (coloca una lápida para poder enterrar y revivir aldeanos).",
+                        data.name
+                    ),
+                };
+                for p in host.server_players() {
+                    host.tell(p.uuid, Text::literal(notice.clone()));
+                }
+
+                // Si el atacante es un jugador con `mca:scythe`, absorber alma (`ScytheItem.java` L145)
+                if event.attacker != 0
+                    && let Some(att_uuid) = host.entity(event.attacker).and_then(|r| host.entity_uuid(r))
+                    && host.player_stacks(att_uuid).is_some_and(|stacks| {
+                        stacks
+                            .iter()
+                            .take(9)
+                            .any(|s| s.as_ref().is_some_and(|st| st.item.as_ref() == "mca:scythe"))
+                    })
+                {
+                    let mut pf = load_player_family(host, att_uuid);
+                    if !pf.scythe_has_soul {
+                        pf.scythe_has_soul = true;
+                        save_player_family(host, att_uuid, pf);
+                        let _ = host.play_sound_to(
+                            att_uuid,
+                            "minecraft:block.bell.resonate",
+                            "players",
+                            Some(pos),
+                            1.0,
+                            0.9,
+                        );
+                        host.tell(
+                            att_uuid,
+                            Text::literal(
+                                "[MCA] 💀 ¡Tu Guadaña absorbió un alma! Úsala sobre una lápida ocupada para resucitarla.",
+                            ),
+                        );
+                    }
+                }
+            }
+            return Flow::Continue;
+        }
+
+        // 2. Muerte del boss `mca:grim_reaper`: drop `mca:scythe` + logro `grim_reaper` (desbloquea Monarca)
+        if event.kind == "mca:grim_reaper" {
+            let rpos = host
+                .entity(event.entity)
+                .and_then(|r| host.entity_position(r))
+                .unwrap_or([0.0, 64.0, 0.0]);
+            if let Ok(mut reapers) = self.active_reapers.write() {
+                reapers.remove(&event.entity);
+            }
+            self.clear_reaper_boss_bars(host);
+
+            let mut gave_scythe = false;
+            for p in host.server_players() {
+                let dx = p.position[0] - rpos[0];
+                let dz = p.position[2] - rpos[2];
+                if dx * dx + dz * dz <= 64.0 * 64.0 {
+                    let mut pf = load_player_family(host, p.uuid);
+                    pf.completed_advancements
+                        .insert(ADVANCEMENT_GRIM_REAPER.to_owned());
+                    save_player_family(host, p.uuid, pf);
+                    if !gave_scythe {
+                        let _ = host.run_command(&format!("give {} mca:scythe 1", p.name));
+                        gave_scythe = true;
+                    }
+                    host.tell(
+                        p.uuid,
+                        Text::literal(
+                            "[MCA] ⚔ ¡Has derrotado a La Parca! Obtuviste la Guadaña (mca:scythe) y el logro requerido para rango Monarca.",
+                        ),
+                    );
+                }
+            }
+        }
+        Flow::Continue
     }
 
     fn use_item(&self, host: &mut dyn Host, event: &mut UseItemEvent<'_>) -> Flow {
@@ -3037,7 +3578,7 @@ impl Hooks for McaMod {
             let mut vm = load_village_manager(host);
             let village = vm.get_or_create_near(bpos, self.next_seed(pu as u64));
             self.sync_loaded_villagers_into_village(host, village);
-            let adv = BTreeSet::new();
+            let adv = load_player_family(host, pu).completed_advancements;
             let bp = {
                 let Ok(cat) = self.catalog.read() else {
                     continue;
@@ -3081,6 +3622,374 @@ impl Hooks for McaMod {
                         host.tell(p.uuid, Text::literal(msg.clone()));
                     }
                 }
+            }
+        }
+
+        // 1E. Abrir `DestinyScreen` / menú Destino diferido (tras `HelloAck`)
+        let ready_destiny: Vec<u128> = {
+            if let Ok(mut q) = self.pending_destiny_opens.lock() {
+                if q.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut due = Vec::new();
+                    q.retain(|&(pu, at)| {
+                        if now >= at {
+                            due.push(pu);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    due
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        for pu in ready_destiny {
+            self.open_destiny_for(host, pu);
+        }
+
+        // 1F. Resurrecciones activas en lápidas (`TombstoneBlock.Data.tick`: 500 ticks)
+        {
+            let mut gm = load_graveyard_manager(host);
+            let has_active_res = gm.graves.values().any(|g| g.is_resurrecting());
+            if has_active_res {
+                let events = gm.tick_resurrections(now);
+                save_graveyard_manager(host, gm);
+                for ev in events {
+                    match ev {
+                        ResurrectionTickEvent::Bell { pos, cure } => {
+                            let snd = if cure {
+                                "minecraft:block.bell.use"
+                            } else {
+                                "minecraft:entity.polar_bear.ambient"
+                            };
+                            let at = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+                            for p in host.server_players() {
+                                let _ = host.play_sound_to(p.uuid, snd, "blocks", Some(at), 1.0, 1.0);
+                                let _ = host.send_particles(
+                                    p.uuid,
+                                    ParticleType::Smoke,
+                                    at,
+                                    [0.35, 0.5, 0.35],
+                                    0.02,
+                                    6,
+                                    false,
+                                    ParticleOptions::None,
+                                );
+                            }
+                        }
+                        ResurrectionTickEvent::Lightning { pos } => {
+                            let _ = host.summon(
+                                "minecraft:overworld",
+                                "minecraft:lightning_bolt",
+                                [pos[0] as f64 + 0.5, pos[1] as f64, pos[2] as f64 + 0.5],
+                                Compound::default(),
+                            );
+                        }
+                        ResurrectionTickEvent::Completed { pos, villager, cure } => {
+                            let at = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.6, pos[2] as f64 + 0.5];
+                            let _ = host.summon(
+                                "minecraft:overworld",
+                                "minecraft:lightning_bolt",
+                                [pos[0] as f64 + 0.5, pos[1] as f64, pos[2] as f64 + 0.5],
+                                Compound::default(),
+                            );
+                            let vdata_nbt: Compound = [
+                                ("profession".into(), Tag::String(villager.profession.as_str().into())),
+                                ("type".into(), Tag::String("minecraft:plains".into())),
+                                ("level".into(), Tag::Int(1)),
+                            ]
+                            .into();
+                            let nbt: Compound = [
+                                ("CustomName".into(), Tag::String(villager.name.as_str().into())),
+                                ("CustomNameVisible".into(), Tag::Byte(1)),
+                                ("VillagerData".into(), Tag::Compound(vdata_nbt)),
+                            ]
+                            .into();
+                            if let Some(eid) =
+                                host.summon("minecraft:overworld", "minecraft:villager", at, nbt)
+                            {
+                                let _ = VILLAGER_DATA.set(host, Holder::Entity(eid), villager.clone());
+                                apply_visible_name(host, eid, &villager.name);
+                                self.sync_tracking_sets(eid, &villager);
+                                self.sync_villager_into_village(host, eid, &villager, None);
+                            }
+                            let msg = if cure {
+                                format!("[MCA] ✨ ¡{} ha resucitado lleno de vida en ({}, {}, {})!", villager.name, pos[0], pos[1], pos[2])
+                            } else {
+                                format!("[MCA] 💀 ¡{} ha regresado de entre los muertos en ({}, {}, {})!", villager.name, pos[0], pos[1], pos[2])
+                            };
+                            for p in host.server_players() {
+                                host.tell(p.uuid, Text::literal(msg.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1G. Rituales de invocación de La Parca (`ReaperSpawner.ActiveSummon`: 100 ticks)
+        {
+            let mut gm = load_graveyard_manager(host);
+            if !gm.active_rituals.is_empty() {
+                let mut to_spawn = Vec::new();
+                let mut lightnings = Vec::new();
+                gm.active_rituals.retain_mut(|r| {
+                    if host.block(r.fire_pos) != "mca:infernal_flame" {
+                        return false;
+                    }
+                    r.ticks_remaining = r.ticks_remaining.saturating_sub(1);
+                    if r.ticks_remaining % 20 == 0 {
+                        lightnings.push(r.spawn_pos);
+                    }
+                    if r.ticks_remaining == 0 {
+                        to_spawn.push(r.spawn_pos);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                save_graveyard_manager(host, gm);
+                for lp in lightnings {
+                    let _ = host.summon(
+                        "minecraft:overworld",
+                        "minecraft:lightning_bolt",
+                        [lp[0] as f64 + 0.5, lp[1] as f64, lp[2] as f64 + 0.5],
+                        Compound::default(),
+                    );
+                }
+                for sp in to_spawn {
+                    let pos = [sp[0] as f64 + 0.5, sp[1] as f64, sp[2] as f64 + 0.5];
+                    let nbt: Compound = [
+                        ("CustomName".into(), Tag::String("La Parca".into())),
+                        ("CustomNameVisible".into(), Tag::Byte(1)),
+                    ]
+                    .into();
+                    if let Some(rid) = host.summon("minecraft:overworld", "mca:grim_reaper", pos, nbt) {
+                        let _ = host.set_mob_health("minecraft:overworld", rid, REAPER_MAX_HEALTH);
+                        if let Ok(mut reapers) = self.active_reapers.write() {
+                            reapers.insert(rid, ReaperCombatState::default());
+                        }
+                        for p in host.server_players() {
+                            let _ = host.play_sound_to(
+                                p.uuid,
+                                "mca:reaper.summon",
+                                "hostile",
+                                Some(pos),
+                                1.0,
+                                1.0,
+                            );
+                            host.tell(
+                                p.uuid,
+                                Text::literal("[MCA] ☠ ¡La Parca (Grim Reaper) ha aparecido!"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1H. IA 1:1 y Boss Bar púrpura de `mca:grim_reaper` (`GrimReaperEntity` + `MeleeGoal` + `RestGoal`)
+        let reaper_ids: Vec<u32> = self
+            .active_reapers
+            .read()
+            .ok()
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default();
+        if !reaper_ids.is_empty() {
+            let players = host.server_players();
+            let mut active_viewers: HashSet<u128> = HashSet::new();
+            let mut primary_progress: Option<f32> = None;
+            let mut stale_reapers = Vec::new();
+
+            for rid in reaper_ids {
+                let Some(r_ref) = host.entity(rid) else {
+                    stale_reapers.push(rid);
+                    continue;
+                };
+                let Some(rpos) = host.entity_position(r_ref) else {
+                    stale_reapers.push(rid);
+                    continue;
+                };
+                let hp = read_mob_health(host, rid).unwrap_or(REAPER_MAX_HEALTH);
+                if hp <= 0.0 {
+                    stale_reapers.push(rid);
+                    continue;
+                }
+                let progress = (hp / REAPER_MAX_HEALTH).clamp(0.0, 1.0);
+                if primary_progress.is_none() {
+                    primary_progress = Some(progress);
+                }
+
+                // Jugador más cercano dentro de 48 bloques
+                let nearest_player = players
+                    .iter()
+                    .filter(|p| p.game_mode != 3)
+                    .filter_map(|p| {
+                        let dx = p.position[0] - rpos[0];
+                        let dy = p.position[1] - rpos[1];
+                        let dz = p.position[2] - rpos[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 <= 48.0 * 48.0 {
+                            active_viewers.insert(p.uuid);
+                            Some((p, d2))
+                        } else {
+                            None
+                        }
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+
+                let mut rc = self
+                    .active_reapers
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&rid).cloned())
+                    .unwrap_or_default();
+                rc.tick_count = rc.tick_count.saturating_add(1);
+
+                // Fase `Rest` (`GrimReaperRestGoal`: cada 20% HP perdido)
+                if rc.should_start_rest(hp) {
+                    rc.begin_rest();
+                    let _ = host.entity_teleport_to(r_ref, [rpos[0], rpos[1] + 8.0, rpos[2]], None);
+                }
+
+                if rc.healing_ticks > 0 {
+                    rc.healing_ticks -= 1;
+                    rc.state = ReaperAttackState::Rest;
+                    let heal_step = (10 + rc.healing_count * 5).max(1);
+                    if rc.healing_ticks % heal_step == 0 {
+                        let _ = host.set_mob_health(
+                            "minecraft:overworld",
+                            rid,
+                            (hp + 1.0).min(REAPER_MAX_HEALTH),
+                        );
+                    }
+                    if rc.healing_ticks % 50 == 0 {
+                        let seed = self.next_seed(now ^ rid as u64);
+                        let dx = ((seed % 17) as i64 - 8) as f64;
+                        let dz = (((seed >> 8) % 17) as i64 - 8) as f64;
+                        let strike = [rpos[0] + dx, rpos[1] - 6.0, rpos[2] + dz];
+                        let _ = host.summon(
+                            "minecraft:overworld",
+                            "minecraft:lightning_bolt",
+                            strike,
+                            Compound::default(),
+                        );
+                        if rc.healing_ticks % 100 == 0 {
+                            let minion = if (seed & 1) == 0 {
+                                "minecraft:zombie"
+                            } else {
+                                "minecraft:skeleton"
+                            };
+                            let _ = host.summon(
+                                "minecraft:overworld",
+                                minion,
+                                strike,
+                                Compound::default(),
+                            );
+                        }
+                    }
+                    if rc.healing_ticks == 0 {
+                        rc.state = ReaperAttackState::Idle;
+                    }
+                } else if let Some((target, d2)) = nearest_player {
+                    let tpos = target.position;
+                    let _ = host.mob_look_at("minecraft:overworld", rid, [tpos[0], tpos[1] + 1.5, tpos[2]]);
+                    if rc.can_start_melee(d2) {
+                        rc.begin_melee();
+                    }
+                    if rc.block_ticks > 0 {
+                        rc.block_ticks -= 1;
+                        rc.state = ReaperAttackState::Block;
+                        if d2 <= 4.0 {
+                            let s = self.next_seed(now ^ rid as u64);
+                            let tx = rpos[0] + ((s % 10) as f64 - 5.0);
+                            let tz = rpos[2] + (((s >> 8) % 10) as f64 - 5.0);
+                            let _ = host.entity_teleport_to(r_ref, [tx, rpos[1] + 2.0, tz], None);
+                        }
+                    } else if rc.attack_ticks > 0 {
+                        rc.attack_ticks -= 1;
+                        rc.state = ReaperAttackState::Pre;
+                        if now % 4 == 0 {
+                            let _ = host.mob_navigate("minecraft:overworld", rid, tpos, 1, 1.35);
+                        }
+                        if d2 <= 3.2 * 3.2 {
+                            rc.attack_ticks = 0;
+                            rc.state = ReaperAttackState::Post;
+                            let _ = host.play_sound_to(
+                                target.uuid,
+                                "mca:reaper.scythe_swing",
+                                "hostile",
+                                Some(tpos),
+                                1.0,
+                                1.0,
+                            );
+                            if target.game_mode != 1 {
+                                let _ = host.run_command(&format!(
+                                    "damage {} {} minecraft:mob_attack",
+                                    target.name, REAPER_ATTACK_DAMAGE
+                                ));
+                                let _ = host.run_command(&format!(
+                                    "effect give {} minecraft:wither 10 0",
+                                    target.name
+                                ));
+                            }
+                        }
+                    } else if rc.retreat_ticks > 0 {
+                        rc.retreat_ticks -= 1;
+                        rc.state = ReaperAttackState::Post;
+                        if rc.retreat_ticks == 0 {
+                            rc.state = ReaperAttackState::Idle;
+                        }
+                    } else if now % 12 == 0 {
+                        let _ = host.mob_navigate("minecraft:overworld", rid, tpos, 2, 1.15);
+                    }
+                }
+
+                if let Ok(mut reapers) = self.active_reapers.write() {
+                    reapers.insert(rid, rc);
+                }
+            }
+
+            if !stale_reapers.is_empty()
+                && let Ok(mut reapers) = self.active_reapers.write()
+            {
+                for sid in stale_reapers {
+                    reapers.remove(&sid);
+                }
+            }
+
+            // Sincronizar Boss Bar púrpura (`BossBarColor.PURPLE = 5`, `darken = true`)
+            if let Some(progress) = primary_progress {
+                let bar = NativeBossBar {
+                    name: Text::literal("La Parca (Grim Reaper)"),
+                    progress,
+                    color: 5,
+                    overlay: 0,
+                    darken: true,
+                    music: false,
+                    fog: false,
+                };
+                for &pu in &active_viewers {
+                    let _ = host.boss_bar(pu, REAPER_BOSS_BAR_ID, Some(&bar));
+                }
+                let removed: Vec<u128> = self
+                    .reaper_bar_viewers
+                    .write()
+                    .ok()
+                    .map(|mut prev| {
+                        let gone: Vec<u128> = prev.difference(&active_viewers).copied().collect();
+                        *prev = active_viewers;
+                        gone
+                    })
+                    .unwrap_or_default();
+                for pu in removed {
+                    let _ = host.boss_bar(pu, REAPER_BOSS_BAR_ID, None);
+                }
+            } else {
+                self.clear_reaper_boss_bars(host);
             }
         }
 
@@ -3622,7 +4531,53 @@ impl Hooks for McaMod {
     }
 
     fn menu_clicked(&self, host: &mut dyn Host, event: &mut MenuClickedEvent) {
-        // 0. Menú cofre de Plano de Aldea (`mca:blueprint`) en Starling (Android)
+        // 0A. Menú cofre de Destino (`Destiny`) en Starling (Android)
+        let dest_sess = self
+            .active_destiny_menus
+            .read()
+            .ok()
+            .and_then(|map| map.get(&event.uuid).copied());
+        if let Some((win, cur_gender)) = dest_sess
+            && win == event.window
+        {
+            let Ok(slot) = usize::try_from(event.slot) else {
+                return;
+            };
+            match slot {
+                4 => {
+                    let next_g = match cur_gender {
+                        Gender::Male => Gender::Female,
+                        Gender::Female => Gender::Male,
+                    };
+                    if let Ok(mut map) = self.active_destiny_menus.write() {
+                        map.insert(event.uuid, (win, next_g));
+                    }
+                    let vm = load_village_manager(host);
+                    let vn = vm.villages.values().next().map(|v| v.name.clone());
+                    host.set_menu_items(
+                        event.uuid,
+                        build_starling_destiny_items(next_g, vn.as_deref()),
+                    );
+                }
+                11 => {
+                    host.close_menu(event.uuid);
+                    self.apply_destiny_choice(host, event.uuid, cur_gender, "village");
+                }
+                13 => {
+                    host.close_menu(event.uuid);
+                    self.apply_destiny_choice(host, event.uuid, cur_gender, "somewhere");
+                }
+                15 => {
+                    host.close_menu(event.uuid);
+                    self.apply_destiny_choice(host, event.uuid, cur_gender, "cabin");
+                }
+                s if s == CHEST_CLOSE_SLOT => host.close_menu(event.uuid),
+                _ => {}
+            }
+            return;
+        }
+
+        // 0B. Menú cofre de Plano de Aldea (`mca:blueprint`) en Starling (Android)
         let bp_window = self
             .active_bp_menus
             .read()
@@ -3879,6 +4834,11 @@ impl Hooks for McaMod {
     }
 
     fn menu_closed(&self, host: &mut dyn Host, event: &mut MenuClosedEvent) {
+        if let Ok(mut map) = self.active_destiny_menus.write()
+            && map.get(&event.uuid).is_some_and(|&(w, _)| w == event.window)
+        {
+            map.remove(&event.uuid);
+        }
         if let Ok(mut map) = self.active_bp_menus.write()
             && map.get(&event.uuid) == Some(&event.window)
         {
@@ -4079,7 +5039,7 @@ impl Hooks for McaMod {
                 host.tell(
                     player_id,
                     Text::literal(format!(
-                        "[MCA] Horizon MCA v{} (proto {}, Fase 6A: Aldeas, Edificios, Rangos, Impuestos y Plano).",
+                        "[MCA] Horizon MCA v{} (proto {}, Fase 6B: Destino, Cementerio, Lápidas, Báculo y La Parca).",
                         MOD_VERSION, PROTOCOL_VERSION
                     )),
                 );
@@ -4556,7 +5516,7 @@ impl Hooks for McaMod {
                 let mut vm = load_village_manager(host);
                 let village = vm.get_or_create_near(bpos, self.next_seed(player_id as u64));
                 self.sync_loaded_villagers_into_village(host, village);
-                let adv = BTreeSet::new();
+                let adv = load_player_family(host, player_id).completed_advancements;
                 let bp = {
                     let Ok(cat) = self.catalog.read() else {
                         return Flow::Cancel;
@@ -4654,11 +5614,66 @@ impl Hooks for McaMod {
                     )),
                 );
             }
+            McaCommand::Destiny => {
+                if let Ok(mut q) = self.pending_destiny_opens.lock() {
+                    q.push((player_id, self.server_ticks.load(Ordering::Relaxed)));
+                }
+            }
+            McaCommand::Graves => {
+                let gm = load_graveyard_manager(host);
+                if gm.graves.is_empty() {
+                    host.tell(
+                        player_id,
+                        Text::literal("[MCA] No hay lápidas registradas todavía. Coloca cualquier lápida (mca:*_headstone) para crear un cementerio."),
+                    );
+                } else {
+                    host.tell(
+                        player_id,
+                        Text::literal(format!("=== Cementerio ({} lápidas) ===", gm.graves.len())),
+                    );
+                    for g in gm.graves.values().take(12) {
+                        let status = match &g.occupant {
+                            Some(v) if g.is_resurrecting() => format!("Resucitando a {}...", v.name),
+                            Some(v) => format!("Ocupada: {} ({})", v.name, v.profession_label_es()),
+                            None => "Vacía".to_owned(),
+                        };
+                        host.tell(
+                            player_id,
+                            Text::literal(format!(
+                                "  ({}, {}, {}) — {}",
+                                g.pos[0], g.pos[1], g.pos[2], status
+                            )),
+                        );
+                    }
+                }
+            }
+            McaCommand::SummonReaper => {
+                let pos = [
+                    event.player.position[0] + 4.0,
+                    event.player.position[1] + 4.0,
+                    event.player.position[2],
+                ];
+                let nbt: Compound = [
+                    ("CustomName".into(), Tag::String("La Parca".into())),
+                    ("CustomNameVisible".into(), Tag::Byte(1)),
+                ]
+                .into();
+                if let Some(rid) = host.summon("minecraft:overworld", "mca:grim_reaper", pos, nbt) {
+                    let _ = host.set_mob_health("minecraft:overworld", rid, REAPER_MAX_HEALTH);
+                    if let Ok(mut reapers) = self.active_reapers.write() {
+                        reapers.insert(rid, ReaperCombatState::default());
+                    }
+                    host.tell(
+                        player_id,
+                        Text::literal("[MCA] ☠ ¡La Parca (300 HP) ha sido invocada! (Ritual survival: bloque de esmeralda + 3 pilares de obsidiana encendidos de noche)."),
+                    );
+                }
+            }
             McaCommand::Help => {
                 host.tell(
                     player_id,
                     Text::literal(
-                        "[MCA] Comandos: /mca spawn | /mca village [scan|rename|tax|collect] | /mca family | /mca name-baby | /mca grow | /mca inv | /mca chore <tarea> | /mca guard | /mca propose | /mca accept | /mca divorce | /mca set-hearts <n>",
+                        "[MCA] Comandos: /mca destiny | /mca graves | /mca reaper | /mca village [scan|clear|rename|tax|collect] | /mca family | /mca spawn | /mca inv | /mca chore <tarea> | /mca guard",
                     ),
                 );
             }
@@ -4748,6 +5763,7 @@ impl Hooks for McaMod {
                         family_tree: None,
                         blueprint: None,
                         blueprint_tab: 0,
+                        destiny: None,
                         last_speech: None,
                         last_delta: None,
                         last_analysis: prev_analysis,
@@ -4878,6 +5894,7 @@ impl Hooks for McaMod {
                         family_tree: None,
                         blueprint: None,
                         blueprint_tab: 0,
+                        destiny: None,
                         last_speech: Some("Editor de apariencia: elige pelo, color, ropa u ojos.".to_owned()),
                         last_delta: None,
                         last_analysis: None,
@@ -4914,7 +5931,47 @@ impl Hooks for McaMod {
                         family_tree: None,
                         blueprint: Some(summary),
                         blueprint_tab: prev_tab,
+                        destiny: None,
                         last_speech: notice,
+                        last_delta: None,
+                        last_analysis: None,
+                    });
+                }
+                if !host.mod_screen_open(MOD_SCREEN_ID) {
+                    self.queue_client_action(PendingClientAction::OpenScreen);
+                }
+            }
+            ServerToClient::OpenDestiny {
+                player_name,
+                gender,
+                village_name,
+            } => {
+                if let Ok(mut ui_guard) = self.client_ui.write() {
+                    *ui_guard = Some(InteractUiState {
+                        entity_id: 0,
+                        villager: VillagerData::default(),
+                        player_hearts: 0,
+                        relationship: RelationshipState::Single,
+                        spouse_name: None,
+                        father_name: None,
+                        mother_name: None,
+                        can_trade: false,
+                        move_state: MoveState::Move,
+                        chore: mca_core::chores::Chore::None,
+                        is_guard: false,
+                        held_item: None,
+                        page: ScreenPage::Destiny,
+                        in_gift_mode: false,
+                        dialogue: None,
+                        family_tree: None,
+                        blueprint: None,
+                        blueprint_tab: 0,
+                        destiny: Some(DestinyUiState {
+                            player_name,
+                            gender,
+                            village_name,
+                        }),
+                        last_speech: None,
                         last_delta: None,
                         last_analysis: None,
                     });
@@ -4987,6 +6044,32 @@ impl Hooks for McaMod {
             }
             ClientToServer::BlueprintAction { action } => {
                 self.handle_blueprint_action(host, event.player, &action, false);
+            }
+            ClientToServer::SelectDestiny {
+                gender,
+                destination,
+            } => {
+                self.apply_destiny_choice(host, event.player, gender, &destination);
+                let close_pkt = ServerToClient::InteractFeedback {
+                    entity_id: 0,
+                    villager: VillagerData::default(),
+                    player_hearts: 0,
+                    relationship: RelationshipState::Single,
+                    spouse_name: None,
+                    can_trade: false,
+                    move_state: MoveState::Move,
+                    chore: Chore::None,
+                    is_guard: false,
+                    held_item: None,
+                    speech: None,
+                    hearts_delta: 0,
+                    success: true,
+                    analysis: None,
+                    close_screen: true,
+                };
+                if let Ok(bytes) = encode_message(&close_pkt) {
+                    let _ = host.net_send_to_player(event.player, CHANNEL_S2C, &bytes);
+                }
             }
             ClientToServer::CloseInteract { entity_id } => {
                 if entity_id != 0 {
