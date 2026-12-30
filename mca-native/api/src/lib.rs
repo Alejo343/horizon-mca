@@ -507,19 +507,19 @@ fn weapon_damage(item_id: Option<&str>) -> f32 {
     }
 }
 
-fn read_entity_health(host: &mut dyn Host, entity_id: u32) -> f32 {
-    let Some(ent_ref) = host.entity(entity_id) else {
-        return 0.0;
-    };
-    let Some(nbt) = host.entity_nbt(ent_ref) else {
-        return 20.0;
-    };
+fn read_entity_health_opt(host: &mut dyn Host, entity_id: u32) -> Option<f32> {
+    let ent_ref = host.entity(entity_id)?;
+    let nbt = host.entity_nbt(ent_ref)?;
     match nbt.get(&"Health".into()) {
-        Some(Tag::Float(bits)) => f32::from_bits(*bits),
-        Some(Tag::Double(bits)) => f64::from_bits(*bits) as f32,
-        Some(Tag::Int(hp)) => *hp as f32,
-        _ => 20.0,
+        Some(Tag::Float(bits)) => Some(f32::from_bits(*bits)),
+        Some(Tag::Double(bits)) => Some(f64::from_bits(*bits) as f32),
+        Some(Tag::Int(hp)) => Some(*hp as f32),
+        _ => None,
     }
+}
+
+fn read_entity_health(host: &mut dyn Host, entity_id: u32) -> f32 {
+    read_entity_health_opt(host, entity_id).unwrap_or(0.0)
 }
 
 fn set_single_block(host: &mut dyn Host, dim: &str, pos: [i32; 3], block_state: &str) -> bool {
@@ -2584,6 +2584,73 @@ impl McaMod {
         for pu in viewers {
             let _ = host.boss_bar(pu, REAPER_BOSS_BAR_ID, None);
         }
+        // También limpiar a cualquier jugador conectado por si quedó residual
+        for p in host.server_players() {
+            let _ = host.boss_bar(p.uuid, REAPER_BOSS_BAR_ID, None);
+        }
+    }
+
+    /// Entrega recompensas (`mca:scythe` + logro `grim_reaper` para Monarca) y limpia la Boss Bar
+    /// una sola vez por entidad de `mca:grim_reaper`.
+    fn finish_reaper_death(&self, host: &mut dyn Host, entity_id: u32, fallback_pos: [f64; 3]) {
+        let removed = self
+            .active_reapers
+            .write()
+            .ok()
+            .and_then(|mut m| m.remove(&entity_id));
+        let Some(rc) = removed else {
+            return;
+        };
+        let rpos = host
+            .entity(entity_id)
+            .and_then(|r| host.entity_position(r))
+            .unwrap_or(if rc.last_pos != [0.0, 64.0, 0.0] {
+                rc.last_pos
+            } else {
+                fallback_pos
+            });
+        let still_any = self
+            .active_reapers
+            .read()
+            .ok()
+            .is_some_and(|m| !m.is_empty());
+        if !still_any {
+            self.clear_reaper_boss_bars(host);
+        }
+
+        let mut gave_scythe = false;
+        let players = host.server_players();
+        for p in &players {
+            let dx = p.position[0] - rpos[0];
+            let dz = p.position[2] - rpos[2];
+            if dx * dx + dz * dz <= 96.0 * 96.0 || players.len() == 1 {
+                let mut pf = load_player_family(host, p.uuid);
+                pf.completed_advancements
+                    .insert(ADVANCEMENT_GRIM_REAPER.to_owned());
+                save_player_family(host, p.uuid, pf);
+                if !gave_scythe {
+                    let stack = ItemStack::new("mca:scythe", 1);
+                    if host.give_stack(p.uuid, stack).is_some() {
+                        let _ = host.run_command(&format!("give {} mca:scythe 1", p.name));
+                    }
+                    gave_scythe = true;
+                }
+                let _ = host.play_sound_to(
+                    p.uuid,
+                    "mca:reaper.death",
+                    "hostile",
+                    Some(rpos),
+                    1.0,
+                    1.0,
+                );
+                host.tell(
+                    p.uuid,
+                    Text::literal(
+                        "[MCA] ⚔ ¡Has derrotado a La Parca! Obtuviste la Guadaña (mca:scythe) y el logro requerido para rango Monarca.",
+                    ),
+                );
+            }
+        }
     }
 }
 
@@ -2849,6 +2916,25 @@ impl Hooks for McaMod {
         let clicked = host.block(event.pos);
         let held: &str = &*event.stack.item;
 
+        // 0. Plano de Aldea y Registro Civil también deben abrir al hacer clic derecho apuntando a un bloque
+        // (en Horizon multijugador y singleplayer loopback, `GuestUse::OnBlock` solo invoca `use_item_on`).
+        if held == "mca:blueprint" {
+            if let Ok(mut q) = self.pending_bp_opens.lock()
+                && !q.iter().any(|&(u, is_bp)| u == player.uuid && is_bp)
+            {
+                q.push((player.uuid, true));
+            }
+            return Flow::Cancel;
+        }
+        if held == "mca:civil_registry" {
+            if let Ok(mut q) = self.pending_bp_opens.lock()
+                && !q.iter().any(|&(u, is_bp)| u == player.uuid && !is_bp)
+            {
+                q.push((player.uuid, false));
+            }
+            return Flow::Cancel;
+        }
+
         // 1. Ritual oficial de invocación de La Parca (`ReaperSpawner.java`): encender bloque de esmeralda
         if clicked == "minecraft:emerald_block"
             && matches!(held, "minecraft:flint_and_steel" | "minecraft:fire_charge")
@@ -3014,38 +3100,36 @@ impl Hooks for McaMod {
             return Flow::Continue;
         }
 
-        // 2. Muerte del boss `mca:grim_reaper`: drop `mca:scythe` + logro `grim_reaper` (desbloquea Monarca)
-        if event.kind == "mca:grim_reaper" {
+        // 2. Muerte del boss `mca:grim_reaper` (también por entidad rastreada si la plantilla `zombie` reporta `minecraft:zombie`):
+        // Si todavía le queda vida virtual > 20 HP, cancelar la muerte prematura y descontar 20 HP;
+        // si ya agotó sus 300 HP, otorgar `mca:scythe` + logro `grim_reaper` y limpiar la Boss Bar.
+        let is_reaper = event.kind == "mca:grim_reaper"
+            || self
+                .active_reapers
+                .read()
+                .ok()
+                .is_some_and(|m| m.contains_key(&event.entity));
+        if is_reaper {
+            let survive_hp = self.active_reapers.write().ok().and_then(|mut map| {
+                let rc = map.get_mut(&event.entity)?;
+                let rem_hit = rc.last_entity_hp.max(1.0);
+                rc.apply_damage(rem_hit);
+                if rc.boss_hp > 0.5 {
+                    rc.last_entity_hp = 20.0;
+                    Some(rc.boss_hp)
+                } else {
+                    None
+                }
+            });
+            if survive_hp.is_some() {
+                let _ = host.set_mob_health("minecraft:overworld", event.entity, 20.0);
+                return Flow::Cancel;
+            }
             let rpos = host
                 .entity(event.entity)
                 .and_then(|r| host.entity_position(r))
                 .unwrap_or([0.0, 64.0, 0.0]);
-            if let Ok(mut reapers) = self.active_reapers.write() {
-                reapers.remove(&event.entity);
-            }
-            self.clear_reaper_boss_bars(host);
-
-            let mut gave_scythe = false;
-            for p in host.server_players() {
-                let dx = p.position[0] - rpos[0];
-                let dz = p.position[2] - rpos[2];
-                if dx * dx + dz * dz <= 64.0 * 64.0 {
-                    let mut pf = load_player_family(host, p.uuid);
-                    pf.completed_advancements
-                        .insert(ADVANCEMENT_GRIM_REAPER.to_owned());
-                    save_player_family(host, p.uuid, pf);
-                    if !gave_scythe {
-                        let _ = host.run_command(&format!("give {} mca:scythe 1", p.name));
-                        gave_scythe = true;
-                    }
-                    host.tell(
-                        p.uuid,
-                        Text::literal(
-                            "[MCA] ⚔ ¡Has derrotado a La Parca! Obtuviste la Guadaña (mca:scythe) y el logro requerido para rango Monarca.",
-                        ),
-                    );
-                }
-            }
+            self.finish_reaper_death(host, event.entity, rpos);
         }
         Flow::Continue
     }
@@ -3756,9 +3840,11 @@ impl Hooks for McaMod {
                     ]
                     .into();
                     if let Some(rid) = host.summon("minecraft:overworld", "mca:grim_reaper", pos, nbt) {
-                        let _ = host.set_mob_health("minecraft:overworld", rid, REAPER_MAX_HEALTH);
+                        let _ = host.set_mob_health("minecraft:overworld", rid, 20.0);
                         if let Ok(mut reapers) = self.active_reapers.write() {
-                            reapers.insert(rid, ReaperCombatState::default());
+                            let mut st = ReaperCombatState::default();
+                            st.last_pos = pos;
+                            reapers.insert(rid, st);
                         }
                         for p in host.server_players() {
                             let _ = host.play_sound_to(
@@ -3779,7 +3865,7 @@ impl Hooks for McaMod {
             }
         }
 
-        // 1H. IA 1:1 y Boss Bar púrpura de `mca:grim_reaper` (`GrimReaperEntity` + `MeleeGoal` + `RestGoal`)
+        // 1H. IA 1:1 y Boss Bar púrpura de `mca:grim_reaper` (300 HP virtuales reales + `MeleeGoal` + `RestGoal`)
         let reaper_ids: Vec<u32> = self
             .active_reapers
             .read()
@@ -3790,23 +3876,75 @@ impl Hooks for McaMod {
             let players = host.server_players();
             let mut active_viewers: HashSet<u128> = HashSet::new();
             let mut primary_progress: Option<f32> = None;
-            let mut stale_reapers = Vec::new();
+            let mut dead_reapers: Vec<(u32, [f64; 3])> = Vec::new();
 
             for rid in reaper_ids {
                 let Some(r_ref) = host.entity(rid) else {
-                    stale_reapers.push(rid);
+                    dead_reapers.push((rid, [0.0, 64.0, 0.0]));
                     continue;
                 };
                 let Some(rpos) = host.entity_position(r_ref) else {
-                    stale_reapers.push(rid);
+                    dead_reapers.push((rid, [0.0, 64.0, 0.0]));
                     continue;
                 };
-                let hp = read_entity_health(host, rid);
-                if hp <= 0.0 {
-                    stale_reapers.push(rid);
+                let Some(cur_ent_hp) = read_entity_health_opt(host, rid) else {
+                    dead_reapers.push((rid, rpos));
+                    continue;
+                };
+
+                let mut rc = self
+                    .active_reapers
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&rid).cloned())
+                    .unwrap_or_default();
+                rc.last_pos = rpos;
+                rc.tick_count = rc.tick_count.saturating_add(1);
+
+                // Descontar daño recibido en la entidad subyacente sobre los 300 HP reales del boss
+                let dmg_taken = (rc.last_entity_hp - cur_ent_hp).max(0.0);
+                if dmg_taken > 0.0 {
+                    let dealt = rc.apply_damage(dmg_taken);
+                    if dealt == 0.0 && rc.state == ReaperAttackState::Block {
+                        for p in &players {
+                            let _ = host.play_sound_to(
+                                p.uuid,
+                                "mca:reaper.block",
+                                "hostile",
+                                Some(rpos),
+                                1.0,
+                                1.0,
+                            );
+                        }
+                    }
+                }
+
+                if rc.boss_hp <= 0.0 || cur_ent_hp <= 0.0 {
+                    if cur_ent_hp > 0.0 {
+                        let _ = host.kill_mob("minecraft:overworld", rid);
+                    }
+                    dead_reapers.push((rid, rpos));
                     continue;
                 }
-                let progress = (hp / REAPER_MAX_HEALTH).clamp(0.0, 1.0);
+
+                // Mantener viva la entidad base (20 HP) mientras le queden > 20 HP de boss;
+                // por debajo de 20 HP sincronizamos su salud real con `boss_hp`.
+                if rc.boss_hp > 20.0 {
+                    if cur_ent_hp < 19.5 {
+                        let _ = host.set_mob_health("minecraft:overworld", rid, 20.0);
+                        rc.last_entity_hp = 20.0;
+                    } else {
+                        rc.last_entity_hp = cur_ent_hp;
+                    }
+                } else {
+                    let target_hp = rc.boss_hp.clamp(1.0, 20.0);
+                    if (cur_ent_hp - target_hp).abs() > 0.5 {
+                        let _ = host.set_mob_health("minecraft:overworld", rid, target_hp);
+                    }
+                    rc.last_entity_hp = target_hp;
+                }
+
+                let progress = (rc.boss_hp / REAPER_MAX_HEALTH).clamp(0.0, 1.0);
                 if primary_progress.is_none() {
                     primary_progress = Some(progress);
                 }
@@ -3829,18 +3967,20 @@ impl Hooks for McaMod {
                     })
                     .min_by(|a, b| a.1.total_cmp(&b.1));
 
-                let mut rc = self
-                    .active_reapers
-                    .read()
-                    .ok()
-                    .and_then(|m| m.get(&rid).cloned())
-                    .unwrap_or_default();
-                rc.tick_count = rc.tick_count.saturating_add(1);
-
-                // Fase `Rest` (`GrimReaperRestGoal`: cada 20% HP perdido)
-                if rc.should_start_rest(hp) {
+                // Fase `Rest` (`GrimReaperRestGoal`: cada 20% HP perdido -> 240, 180, 120, 60)
+                if rc.should_start_rest(rc.boss_hp) {
                     rc.begin_rest();
                     let _ = host.entity_teleport_to(r_ref, [rpos[0], rpos[1] + 8.0, rpos[2]], None);
+                    for p in &players {
+                        let _ = host.play_sound_to(
+                            p.uuid,
+                            "minecraft:entity.enderman.teleport",
+                            "hostile",
+                            Some(rpos),
+                            1.0,
+                            0.8,
+                        );
+                    }
                 }
 
                 if rc.healing_ticks > 0 {
@@ -3848,11 +3988,7 @@ impl Hooks for McaMod {
                     rc.state = ReaperAttackState::Rest;
                     let heal_step = (10 + rc.healing_count * 5).max(1);
                     if rc.healing_ticks % heal_step == 0 {
-                        let _ = host.set_mob_health(
-                            "minecraft:overworld",
-                            rid,
-                            (hp + 1.0).min(REAPER_MAX_HEALTH),
-                        );
+                        rc.boss_hp = (rc.boss_hp + 1.0).min(REAPER_MAX_HEALTH);
                     }
                     if rc.healing_ticks % 50 == 0 {
                         let seed = self.next_seed(now ^ rid as u64);
@@ -3941,12 +4077,8 @@ impl Hooks for McaMod {
                 }
             }
 
-            if !stale_reapers.is_empty()
-                && let Ok(mut reapers) = self.active_reapers.write()
-            {
-                for sid in stale_reapers {
-                    reapers.remove(&sid);
-                }
+            for (did, dpos) in dead_reapers {
+                self.finish_reaper_death(host, did, dpos);
             }
 
             // Sincronizar Boss Bar púrpura (`BossBarColor.PURPLE = 5`, `darken = true`)
@@ -5647,9 +5779,11 @@ impl Hooks for McaMod {
                 ]
                 .into();
                 if let Some(rid) = host.summon("minecraft:overworld", "mca:grim_reaper", pos, nbt) {
-                    let _ = host.set_mob_health("minecraft:overworld", rid, REAPER_MAX_HEALTH);
+                    let _ = host.set_mob_health("minecraft:overworld", rid, 20.0);
                     if let Ok(mut reapers) = self.active_reapers.write() {
-                        reapers.insert(rid, ReaperCombatState::default());
+                        let mut st = ReaperCombatState::default();
+                        st.last_pos = pos;
+                        reapers.insert(rid, st);
                     }
                     host.tell(
                         player_id,

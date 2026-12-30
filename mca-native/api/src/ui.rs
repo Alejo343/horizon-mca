@@ -674,8 +674,8 @@ pub fn render_interact_screen(
     if state.page == ScreenPage::Destiny {
         let cx = rx + rw * 0.5;
         let cy = ry + rh * 0.5;
-        let panel_w = 248.0;
-        let panel_h = 198.0;
+        let panel_w = 296.0;
+        let panel_h = 212.0;
         let bx = (cx - panel_w * 0.5).floor();
         let by = (cy - panel_h * 0.5).floor();
 
@@ -691,7 +691,7 @@ pub fn render_interact_screen(
 
         let subtitle = if let Some(ref d) = state.destiny {
             if let Some(ref vn) = d.village_name {
-                format!("¿Quien eres, {}? (Aldea cercana: {})", d.player_name, vn)
+                format!("¿Quien eres, {}? (Aldea: {})", d.player_name, vn)
             } else {
                 format!("¿Quien eres, {}? Elige tu comienzo:", d.player_name)
             }
@@ -708,7 +708,7 @@ pub fn render_interact_screen(
 
         let tip = "Puedes volver a abrir esta pantalla con /mca destiny";
         let tip_w = host.text_width(tip);
-        host.text(batch, tip, [cx - tip_w * 0.5, by + panel_h - 13.0], 0x90A0B8, false);
+        host.text(batch, tip, [cx - tip_w * 0.5, by + panel_h - 11.0], 0x90A0B8, false);
         return;
     }
 

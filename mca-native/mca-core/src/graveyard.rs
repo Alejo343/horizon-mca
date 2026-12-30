@@ -258,10 +258,16 @@ impl GraveyardManager {
     }
 }
 
-/// Estado de combate 1:1 de una instancia viva de `GrimReaperEntity`.
+/// Estado de combate 1:1 de una instancia viva de `GrimReaperEntity` (300 HP reales).
 #[derive(Clone, Debug)]
 pub struct ReaperCombatState {
     pub state: ReaperAttackState,
+    /// Vida real de boss (0.0..=300.0), independiente del límite base de la plantilla `zombie` (20 HP).
+    pub boss_hp: f32,
+    /// Última vida observada en la entidad subyacente para calcular el daño recibido cada tick.
+    pub last_entity_hp: f32,
+    /// Última posición conocida del boss (para otorgar recompensas al morir aunque la entidad desaparezca).
+    pub last_pos: [f64; 3],
     pub tick_count: u32,
     pub last_attack_tick: u32,
     pub block_ticks: u32,
@@ -276,6 +282,9 @@ impl Default for ReaperCombatState {
     fn default() -> Self {
         Self {
             state: ReaperAttackState::Idle,
+            boss_hp: REAPER_MAX_HEALTH,
+            last_entity_hp: 20.0,
+            last_pos: [0.0, 64.0, 0.0],
             tick_count: 0,
             last_attack_tick: 0,
             block_ticks: 0,
@@ -289,6 +298,23 @@ impl Default for ReaperCombatState {
 }
 
 impl ReaperCombatState {
+    /// Aplica daño recibido respetando 1:1 `GrimReaperEntity.hurtServer`:
+    /// - `Block`: 0 daño (bloqueado).
+    /// - `Rest`: 25% de daño.
+    /// - Resto: 100% de daño.
+    pub fn apply_damage(&mut self, raw_damage: f32) -> f32 {
+        if raw_damage <= 0.0 {
+            return 0.0;
+        }
+        let effective = match self.state {
+            ReaperAttackState::Block => 0.0,
+            ReaperAttackState::Rest => raw_damage * 0.25,
+            _ => raw_damage,
+        };
+        self.boss_hp = (self.boss_hp - effective).max(0.0);
+        effective
+    }
+
     /// Comprueba si debe iniciar fase de descanso/curación (`GrimReaperRestGoal.canUse`).
     pub fn should_start_rest(&self, hp: f32) -> bool {
         let threshold =
@@ -377,11 +403,20 @@ mod tests {
         assert!(!is_reaper_night_time(23_500));
 
         let mut rc = ReaperCombatState::default();
+        assert_eq!(rc.boss_hp, 300.0);
         rc.tick_count = 10;
-        assert!(!rc.should_start_rest(250.0));
-        assert!(rc.should_start_rest(240.0)); // 300 * (1 - 1/5) = 240
+        rc.apply_damage(60.0);
+        assert_eq!(rc.boss_hp, 240.0);
+        assert!(rc.should_start_rest(rc.boss_hp)); // 300 * (1 - 1/5) = 240
         rc.begin_rest();
         assert_eq!(rc.state, ReaperAttackState::Rest);
         assert_eq!(rc.healing_ticks, 400);
+        // En fase Rest recibe solo 25% de daño (`GrimReaperEntity.java` L206)
+        rc.apply_damage(20.0);
+        assert_eq!(rc.boss_hp, 235.0);
+        // En fase Block bloquea 100% del daño (`GrimReaperEntity.java` L181)
+        rc.state = ReaperAttackState::Block;
+        rc.apply_damage(50.0);
+        assert_eq!(rc.boss_hp, 235.0);
     }
 }
