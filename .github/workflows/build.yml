@@ -94,8 +94,9 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
-      - name: Cache Cargo registry and sccache (Linux server)
-        uses: actions/cache@v4
+      - name: Restore Cargo registry and sccache (Linux server)
+        id: cache-server
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
@@ -115,6 +116,17 @@ jobs:
         run: |
           python3 scripts/build_engine.py --mode server --out dist/server
           sccache --show-stats || true
+
+      - name: Save Cargo registry and sccache (Linux server)
+        if: always() && steps.cache-server.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ${{ runner.temp }}/sccache
+          key: horizon-server-sccache-${{ env.HORIZON_SERVER_REV }}-${{ hashFiles('mca-native/**/Cargo.toml') }}
 
       - name: Verify binary --launch-api
         run: |
@@ -145,8 +157,9 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
-      - name: Cache Cargo registry and sccache (Windows client)
-        uses: actions/cache@v4
+      - name: Restore Cargo registry and sccache (Windows client)
+        id: cache-client
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
@@ -167,6 +180,17 @@ jobs:
         run: |
           python3 scripts/build_engine.py --mode client --out dist/client-windows
           sccache --show-stats || true
+
+      - name: Save Cargo registry and sccache (Windows client)
+        if: always() && steps.cache-client.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ${{ runner.temp }}/sccache
+          key: horizon-client-win-sccache-280c0ed-${{ hashFiles('mca-native/**/Cargo.toml') }}
 
       - uses: actions/upload-artifact@v4
         with:

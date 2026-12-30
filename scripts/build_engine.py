@@ -31,6 +31,9 @@ TARGETS = {
 }
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
     print(f"+ {' '.join(cmd)}", flush=True)
     proc = subprocess.Popen(
@@ -41,7 +44,7 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
     for line in proc.stdout:
         sys.stdout.write(line)
         sys.stdout.flush()
-        lines.append(line.rstrip("\r\n"))
+        lines.append(ANSI_RE.sub("", line).rstrip("\r\n"))
     rc = proc.wait()
     if rc != 0:
         blocks: list[str] = []
@@ -49,9 +52,9 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
         while i < len(lines) and len(blocks) < 8:
             s = lines[i].lstrip()
             if s.startswith("error[") or s.startswith("error:"):
-                chunk = " | ".join(x.strip() for x in lines[i : i + 5] if x.strip())
+                chunk = " | ".join(x.strip() for x in lines[i : i + 6] if x.strip())
                 blocks.append(chunk)
-                i += 5
+                i += 6
             else:
                 i += 1
         for b in blocks:
