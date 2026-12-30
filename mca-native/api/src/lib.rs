@@ -2552,28 +2552,12 @@ impl McaMod {
         save_graveyard_manager(host, gm);
 
         // Transformar altar -> soul_soil + mca:infernal_flame arriba y en cada tótem
-        let mut edit = NativeBlockEdit::default();
-        edit.palette.push("minecraft:soul_soil".to_owned());
-        edit.palette.push("mca:infernal_flame".to_owned());
-        edit.runs.push(NativeBlockRun {
-            min: altar_pos,
-            max: altar_pos,
-            block: 0,
-        });
+        let _ = set_single_block(host, "minecraft:overworld", altar_pos, "minecraft:soul_soil");
         let fire_above = [altar_pos[0], altar_pos[1] + 1, altar_pos[2]];
-        edit.runs.push(NativeBlockRun {
-            min: fire_above,
-            max: fire_above,
-            block: 1,
-        });
+        let _ = set_single_block(host, "minecraft:overworld", fire_above, "mca:infernal_flame");
         for t in &totems {
-            edit.runs.push(NativeBlockRun {
-                min: *t,
-                max: *t,
-                block: 1,
-            });
+            let _ = set_single_block(host, "minecraft:overworld", *t, "mca:infernal_flame");
         }
-        let _ = host.edit_blocks("minecraft:overworld", &edit);
 
         let _ = host.summon(
             "minecraft:overworld",
