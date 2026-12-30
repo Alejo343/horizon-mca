@@ -2442,15 +2442,28 @@ impl McaMod {
             return;
         };
         let mut pf = load_player_family(host, player_uuid);
+        let already_chosen = pf.destiny_chosen;
         pf.destiny_chosen = true;
         pf.destiny_gender = gender;
-        pf.destiny_origin = Some(destination.to_owned());
+        if !already_chosen {
+            pf.destiny_origin = Some(destination.to_owned());
+        }
         save_player_family(host, player_uuid, pf);
 
         let mut tree = load_family_tree(host);
         let p_node = tree.get_or_create_player(&uuid_hex(player_uuid), &player.name);
         p_node.gender = gender;
         save_family_tree(host, tree);
+
+        if already_chosen {
+            host.tell(
+                player_uuid,
+                Text::literal(
+                    "[MCA] Género actualizado. Tu destino inicial ya fue elegido previamente (el equipo/teletransporte inicial solo se otorga una vez).",
+                ),
+            );
+            return;
+        }
 
         match destination {
             "village" => {
@@ -2730,7 +2743,7 @@ impl Hooks for McaMod {
         }
 
         let msg = format!(
-            "[MCA] Bienvenido, {}! Horizon MCA v{} (Fase 6B: Destino, Cementerio, Lápidas, Báculo y La Parca).",
+            "[MCA] Bienvenido, {}! Horizon MCA v{} (Minecraft 26.3 — Estable).",
             event.name, MOD_VERSION
         );
         host.tell(event.player, Text::literal(msg));
@@ -5159,7 +5172,7 @@ impl Hooks for McaMod {
                 host.tell(
                     player_id,
                     Text::literal(format!(
-                        "[MCA] Horizon MCA v{} (proto {}, Fase 6B: Destino, Cementerio, Lápidas, Báculo y La Parca).",
+                        "[MCA] Horizon MCA v{} (proto {}, Minecraft 26.3 — Estable).",
                         MOD_VERSION, PROTOCOL_VERSION
                     )),
                 );
@@ -6106,7 +6119,7 @@ impl Hooks for McaMod {
     }
 
     fn net_from_client(&self, host: &mut dyn Host, event: &mut NetFromClientEvent<'_>) {
-        if event.channel != CHANNEL_C2S {
+        if event.channel != CHANNEL_C2S || event.data.len() > 8192 {
             return;
         }
         let Ok(msg) = decode_message::<ClientToServer>(event.data) else {

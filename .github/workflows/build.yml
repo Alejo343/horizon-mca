@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
     inputs:
       build_server:
@@ -15,6 +14,10 @@ on:
         description: "Compilar horizon-client.exe Windows x64 (Offline Launcher)"
         type: boolean
         default: true
+      use_github_windows_runner:
+        description: "Usar windows-latest de GitHub en lugar del PC self-hosted"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -139,25 +142,36 @@ jobs:
           retention-days: 14
 
   # Compila `horizon-client.exe` offline (gerdaroot/Horizon-Offline-Launcher @ 280c0ed) con MCA.
+  # Por defecto usa el PC Windows self-hosted con caché persistente en C:\horizon-mca-cache\client.
   build-client-windows:
     name: Build Offline Client (Windows x64)
     needs: test-and-pack
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.build_client_windows) ||
       startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-latest
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.use_github_windows_runner) && 'windows-latest' || fromJSON('["self-hosted", "windows", "x64"]') }}
     timeout-minutes: 90
     env:
       RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows offline horizon-client.exe (Self-Hosted PC, caché local SSD)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.use_github_windows_runner) }}
+        shell: powershell
+        run: |
+          $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          python scripts/build_engine.py --mode client --work-dir "C:\horizon-mca-cache\client" --out dist/client-windows
 
-      - name: Set up sccache
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.use_github_windows_runner }}
+
+      - name: Set up sccache (GitHub hosted fallback)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.use_github_windows_runner }}
         uses: mozilla-actions/sccache-action@v0.0.9
 
-      - name: Restore Cargo registry and sccache (Windows client)
+      - name: Restore Cargo registry and sccache (GitHub hosted fallback)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.use_github_windows_runner }}
         id: cache-client
         uses: actions/cache/restore@v4
         with:
@@ -170,7 +184,8 @@ jobs:
           restore-keys: |
             horizon-client-win-sccache-280c0ed-
 
-      - name: Build Windows offline horizon-client.exe with MCA
+      - name: Build Windows offline horizon-client.exe (GitHub hosted fallback)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.use_github_windows_runner }}
         shell: bash
         env:
           RUSTC_WRAPPER: sccache
@@ -181,8 +196,8 @@ jobs:
           python3 scripts/build_engine.py --mode client --out dist/client-windows
           sccache --show-stats || true
 
-      - name: Save Cargo registry and sccache (Windows client)
-        if: always() && steps.cache-client.outputs.cache-hit != 'true'
+      - name: Save Cargo registry and sccache (GitHub hosted fallback)
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.use_github_windows_runner && steps.cache-client.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -256,9 +271,13 @@ jobs:
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* -R "$REPO" --clobber
           else
+            EXTRA_FLAGS=""
+            if [[ "$TAG" == *-* ]]; then
+              EXTRA_FLAGS="--prerelease"
+            fi
             gh release create "$TAG" release-assets/* \
               -R "$REPO" \
-              --prerelease \
+              $EXTRA_FLAGS \
               --title "Horizon MCA ${TAG}" \
               --notes-file release-notes.md
           fi

@@ -1,7 +1,7 @@
 id = "mca"
 name = "Minecraft Comes Alive (Horizon)"
-version = "0.9.0-alpha.0"
-description = "Port fiel 1:1 de Minecraft Comes Alive Reborn 8.2.3+26.3 para Horizon 26.3 (Fase 6B: Destino, Cementerio, Lápidas, Báculo de la Vida, Guadaña y La Parca)."
+version = "1.0.0"
+description = "Port fiel 1:1 de Minecraft Comes Alive Reborn 8.2.3+26.3 para Horizon 26.3 (v1.0.0 estable)."
 authors = ["horizon-mca", "MCA Reborn contributors (GPL-3.0)"]
 api = "0.2"
 side = "both"
