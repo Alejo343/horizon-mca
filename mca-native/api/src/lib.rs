@@ -664,7 +664,7 @@ fn save_village_manager(host: &mut dyn Host, vm: VillageManager) {
     let _ = VILLAGE_MANAGER.set(host, Holder::Level, vm);
 }
 
-fn load_graveyard_manager(host: &dyn Host) -> GraveyardManager {
+fn load_graveyard_manager(host: &mut dyn Host) -> GraveyardManager {
     GRAVEYARD_MANAGER
         .get_existing(host, Holder::Level)
         .ok()
