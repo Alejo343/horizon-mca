@@ -67,9 +67,8 @@ impl<'a> UiHost<'a> {
         name: &str,
         src: [f32; 4],
         dst: [f32; 4],
-        tint: Option<u32>,
     ) -> bool {
-        self.draw.sprite_region(name, src, dst, tint)
+        self.draw.sprite_region(name, src, dst, None)
     }
 
     fn text(&mut self, _batch: &mut HudBatch, text: &str, at: [f32; 2], color: u32, shadow: bool) {

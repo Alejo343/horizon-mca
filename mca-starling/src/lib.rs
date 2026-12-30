@@ -98,12 +98,11 @@ impl McaStarlingMod {
                 self.send_c2s(
                     host,
                     &ClientToServer::HelloAck {
-                        client_version: MOD_VERSION.to_owned(),
                         protocol: PROTOCOL_VERSION,
                     },
                 );
             }
-            ServerToClient::Ping { nonce } => {
+            ServerToClient::Ping { nonce, .. } => {
                 self.send_c2s(
                     host,
                     &ClientToServer::Pong {
@@ -113,17 +112,20 @@ impl McaStarlingMod {
                     },
                 );
             }
-            ServerToClient::VillagerSync { entity_id, data } => {
+            ServerToClient::VillagerSnapshot {
+                entity_id,
+                villager,
+            } => {
                 if let Ok(mut map) = self.synced_villagers.write() {
-                    map.insert(entity_id, data);
+                    map.insert(entity_id, villager);
                 }
             }
-            ServerToClient::VillagerForget { entity_id } => {
+            ServerToClient::VillagerUntrack { entity_id } => {
                 if let Ok(mut map) = self.synced_villagers.write() {
                     map.remove(&entity_id);
                 }
             }
-            ServerToClient::InteractOpen {
+            ServerToClient::OpenInteract {
                 entity_id,
                 villager,
                 player_hearts,
@@ -136,11 +138,15 @@ impl McaStarlingMod {
                 chore,
                 is_guard,
                 held_item,
-                initial_editor,
             } => {
                 if let Ok(mut map) = self.synced_villagers.write() {
                     map.insert(entity_id, villager.clone());
                 }
+                let prev_analysis = self
+                    .client_ui
+                    .read()
+                    .ok()
+                    .and_then(|u| u.as_ref().and_then(|s| s.last_analysis.clone()));
                 if let Ok(mut ui_guard) = self.client_ui.write() {
                     *ui_guard = Some(InteractUiState {
                         entity_id,
@@ -155,11 +161,7 @@ impl McaStarlingMod {
                         chore,
                         is_guard,
                         held_item,
-                        page: if initial_editor {
-                            ScreenPage::Editor
-                        } else {
-                            ScreenPage::Main
-                        },
+                        page: ScreenPage::Main,
                         in_gift_mode: false,
                         dialogue: None,
                         family_tree: None,
@@ -168,10 +170,41 @@ impl McaStarlingMod {
                         destiny: None,
                         last_speech: None,
                         last_delta: None,
-                        last_analysis: None,
+                        last_analysis: prev_analysis,
                     });
                 }
-                let _ = host.mod_screen_open(MOD_SCREEN_ID);
+                if !host.mod_screen_open(MOD_SCREEN_ID) {
+                    self.queue_action(PendingClientAction::OpenScreen);
+                }
+            }
+            ServerToClient::DialoguePrompt {
+                entity_id,
+                villager,
+                player_hearts,
+                relationship,
+                prompt,
+                analysis,
+                hearts_delta,
+            } => {
+                if let Ok(mut map) = self.synced_villagers.write() {
+                    map.insert(entity_id, villager.clone());
+                }
+                if let Ok(mut ui_guard) = self.client_ui.write()
+                    && let Some(ui) = ui_guard.as_mut()
+                    && ui.entity_id == entity_id
+                {
+                    ui.villager = villager;
+                    ui.player_hearts = player_hearts;
+                    ui.relationship = relationship;
+                    ui.page = ScreenPage::Dialogue;
+                    ui.dialogue = Some(prompt);
+                    if analysis.is_some() {
+                        ui.last_analysis = analysis;
+                    }
+                    if hearts_delta != 0 {
+                        ui.last_delta = Some((hearts_delta, hearts_delta > 0));
+                    }
+                }
             }
             ServerToClient::InteractFeedback {
                 entity_id,
@@ -215,6 +248,10 @@ impl McaStarlingMod {
                     ui.chore = chore;
                     ui.is_guard = is_guard;
                     ui.held_item = held_item;
+                    ui.dialogue = None;
+                    if ui.page == ScreenPage::Dialogue {
+                        ui.page = ScreenPage::Main;
+                    }
                     ui.last_speech = speech;
                     ui.last_delta = if hearts_delta != 0 {
                         Some((hearts_delta, success))
@@ -226,15 +263,6 @@ impl McaStarlingMod {
                     }
                 }
             }
-            ServerToClient::DialoguePrompt { entity_id, prompt } => {
-                if let Ok(mut ui_guard) = self.client_ui.write()
-                    && let Some(ui) = ui_guard.as_mut()
-                    && ui.entity_id == entity_id
-                {
-                    ui.page = ScreenPage::Dialogue;
-                    ui.dialogue = Some(prompt);
-                }
-            }
             ServerToClient::FamilyTreeView { entity_id, summary } => {
                 if let Ok(mut ui_guard) = self.client_ui.write()
                     && let Some(ui) = ui_guard.as_mut()
@@ -244,13 +272,54 @@ impl McaStarlingMod {
                     ui.family_tree = Some(summary);
                 }
             }
-            ServerToClient::BlueprintView { summary } => {
+            ServerToClient::OpenEditor {
+                entity_id,
+                villager,
+                ..
+            } => {
+                if let Ok(mut map) = self.synced_villagers.write() {
+                    map.insert(entity_id, villager.clone());
+                }
+                if let Ok(mut ui_guard) = self.client_ui.write() {
+                    *ui_guard = Some(InteractUiState {
+                        entity_id,
+                        villager,
+                        player_hearts: 0,
+                        relationship: RelationshipState::Single,
+                        spouse_name: None,
+                        father_name: None,
+                        mother_name: None,
+                        can_trade: false,
+                        move_state: MoveState::Move,
+                        chore: Chore::None,
+                        is_guard: false,
+                        held_item: None,
+                        page: ScreenPage::Editor,
+                        in_gift_mode: false,
+                        dialogue: None,
+                        family_tree: None,
+                        blueprint: None,
+                        blueprint_tab: 0,
+                        destiny: None,
+                        last_speech: None,
+                        last_delta: None,
+                        last_analysis: None,
+                    });
+                }
+                if !host.mod_screen_open(MOD_SCREEN_ID) {
+                    self.queue_action(PendingClientAction::OpenScreen);
+                }
+            }
+            ServerToClient::BlueprintView { summary, notice } => {
                 let mut need_open = false;
                 if let Ok(mut ui_guard) = self.client_ui.write() {
                     if let Some(ui) = ui_guard.as_mut()
                         && ui.page == ScreenPage::Blueprint
                     {
                         ui.blueprint = Some(summary);
+                        if notice.is_some() {
+                            ui.last_speech = notice;
+                        }
                     } else {
                         *ui_guard = Some(InteractUiState {
                             entity_id: 0,
@@ -272,20 +341,20 @@ impl McaStarlingMod {
                             blueprint: Some(summary),
                             blueprint_tab: 0,
                             destiny: None,
-                            last_speech: None,
+                            last_speech: notice,
                             last_delta: None,
                             last_analysis: None,
                         });
                         need_open = true;
                     }
                 }
-                if need_open {
-                    let _ = host.mod_screen_open(MOD_SCREEN_ID);
+                if need_open && !host.mod_screen_open(MOD_SCREEN_ID) {
+                    self.queue_action(PendingClientAction::OpenScreen);
                 }
             }
             ServerToClient::OpenDestiny {
                 player_name,
-                default_gender,
+                gender,
                 village_name,
             } => {
                 if let Ok(mut ui_guard) = self.client_ui.write() {
@@ -310,7 +379,7 @@ impl McaStarlingMod {
                         blueprint_tab: 0,
                         destiny: Some(DestinyUiState {
                             player_name,
-                            gender: default_gender,
+                            gender,
                             village_name,
                         }),
                         last_speech: None,
@@ -318,9 +387,10 @@ impl McaStarlingMod {
                         last_analysis: None,
                     });
                 }
-                let _ = host.mod_screen_open(MOD_SCREEN_ID);
+                if !host.mod_screen_open(MOD_SCREEN_ID) {
+                    self.queue_action(PendingClientAction::OpenScreen);
+                }
             }
-            ServerToClient::DialogueResult { .. } => {}
         }
     }
 }
@@ -423,14 +493,13 @@ impl Hooks for McaStarlingMod {
         host: &mut dyn ClientHost,
         event: &mut ScreenMouseButtonPressedPreEvent<'_>,
     ) -> Flow {
-        if event.screen.mod_screen != Some(MOD_SCREEN_ID) || event.button != 0 {
+        if event.screen.mod_screen != Some(MOD_SCREEN_ID) {
             return Flow::Continue;
         }
-        let action = self
-            .client_ui
-            .write()
-            .ok()
-            .and_then(|mut g| g.as_mut().and_then(|st| ui::handle_click(event.screen, st)));
+        let action = self.client_ui.write().ok().and_then(|mut g| {
+            g.as_mut()
+                .and_then(|st| ui::handle_click(event.screen, st, event.button))
+        });
         if let Some(act) = action {
             self.execute_action(host, act);
         }
