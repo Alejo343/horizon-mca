@@ -3668,15 +3668,19 @@ impl Hooks for McaMod {
                             let at = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
                             for p in host.server_players() {
                                 let _ = host.play_sound_to(p.uuid, snd, "blocks", Some(at), 1.0, 1.0);
-                                let _ = host.send_particles(
+                                let _ = host.send_particles_to(
                                     p.uuid,
-                                    ParticleType::Smoke,
+                                    &ParticleOptions::simple(if cure {
+                                        ParticleType::HappyVillager
+                                    } else {
+                                        ParticleType::AngryVillager
+                                    }),
+                                    None,
                                     at,
                                     [0.35, 0.5, 0.35],
                                     0.02,
                                     6,
                                     false,
-                                    ParticleOptions::None,
                                 );
                             }
                         }

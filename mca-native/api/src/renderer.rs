@@ -380,16 +380,16 @@ pub fn render_villager(
 pub fn submit_grim_reaper(
     host: &dyn Host,
     draw: &mut BlockEntityDraw,
-    mob: &NativeMobRender,
+    mob: &NativeMobRender<'_>,
 ) -> bool {
     let tpl = templates();
     let mut part = tpl.wide_clothing.clone();
     pose_humanoid(&mut part, mob, 1.0);
     // Brazos alzados en actitud espectral
-    if let Some(arm) = part.child_mut("left_arm") {
+    if let Some(arm) = part.get_child_mut("left_arm") {
         arm.x_rot -= 0.75;
     }
-    if let Some(arm) = part.child_mut("right_arm") {
+    if let Some(arm) = part.get_child_mut("right_arm") {
         arm.x_rot -= 0.75;
     }
 
