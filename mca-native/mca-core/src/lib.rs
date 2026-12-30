@@ -216,6 +216,7 @@ pub enum McaCommand {
     VillageRename(String),
     VillageTax(u8),
     VillageCollect,
+    VillageClear,
     Help,
 }
 
@@ -295,6 +296,7 @@ pub fn parse_command(raw: &str) -> Option<McaCommand> {
                 Some(McaCommand::VillageTax(pct))
             }
             Some("collect") | Some("cobrar") => Some(McaCommand::VillageCollect),
+            Some("clear") | Some("limpiar") | Some("reset") => Some(McaCommand::VillageClear),
             _ => Some(McaCommand::VillageInfo),
         },
         Some("help") | None => Some(McaCommand::Help),

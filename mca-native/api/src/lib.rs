@@ -15,7 +15,7 @@
 mod renderer;
 mod ui;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -46,7 +46,7 @@ use mca_core::interaction::{
 };
 use mca_core::village::{
     BlueprintSummary, Rank, TAX_SEASON_TICKS, VILLAGE_MERGE_RADIUS, Village, VillageManager,
-    VillageResident, build_blueprint_summary, building_label_es, classify_building,
+    VillageResident, build_blueprint_summary, building_label_es, classify_building_filtered,
 };
 use mca_core::villager::{
     AgeStage, Gender, RelationshipState, Trait, VillagerData, normalize_profession,
@@ -653,46 +653,254 @@ fn build_starling_blueprint_items(bp: &BlueprintSummary) -> Vec<Option<ItemStack
     slots
 }
 
-/// Escanea el volumen `±7` XZ, `-1..=4` Y alrededor de `center` y clasifica el edificio
-/// según los 26 `building_types/*.json` oficiales (dividiendo camas entre 2 porque cada cama son 2 bloques).
-fn scan_building_around(
+fn is_air_like(b: &str) -> bool {
+    b.is_empty()
+        || b == "minecraft:air"
+        || b == "minecraft:cave_air"
+        || b == "minecraft:void_air"
+}
+
+fn is_roof_block(b: &str) -> bool {
+    !is_air_like(b)
+        && !b.ends_with("torch")
+        && !b.ends_with("_leaves")
+        && !b.contains("grass")
+        && !b.contains("flower")
+        && !b.contains("vine")
+        && !b.ends_with("_carpet")
+}
+
+/// Comprueba si la columna `(x, y, z)` tiene techo sólido entre `y+2..=y+10` (fiel a `FloorGeometry`).
+fn has_roof_above(host: &dyn Host, x: i32, y: i32, z: i32) -> Option<i32> {
+    for dy in 2..=10 {
+        let blk = host.block([x, y + dy, z]);
+        if is_roof_block(&blk) {
+            return Some(y + dy);
+        }
+    }
+    None
+}
+
+/// Bloques transitables dentro de una habitación (las paredes, puertas, cercas y muebles bloquean el BFS
+/// para no cruzar a pasillos exteriores ni a casas vecinas).
+fn is_room_passable(b: &str) -> bool {
+    if is_air_like(b) {
+        return true;
+    }
+    if b.ends_with("_door") || b.ends_with("_fence_gate") || b.ends_with("_fence") || b.ends_with("_wall") {
+        return false;
+    }
+    b.ends_with("_bed")
+        || b.ends_with("_carpet")
+        || b.ends_with("torch")
+        || b.ends_with("lantern")
+        || b.ends_with("_sign")
+        || b.ends_with("_banner")
+        || b.ends_with("_pressure_plate")
+        || b.ends_with("_button")
+        || b.ends_with("_trapdoor")
+        || b.ends_with("_slab")
+        || b.ends_with("_stairs")
+        || b.ends_with("_rail")
+        || b == "minecraft:ladder"
+        || b == "minecraft:lever"
+        || b == "minecraft:flower_pot"
+        || b.starts_with("minecraft:potted_")
+        || b == "minecraft:redstone_wire"
+        || b == "minecraft:snow"
+}
+
+fn record_scanned_block(
     host: &dyn Host,
-    center: [i32; 3],
-    catalog: &McaCatalog,
-) -> Option<(mca_core::village::BuildingTypeDef, usize)> {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut bed_blocks = 0usize;
-    for dy in -1..=4 {
-        for dx in -7..=7 {
-            for dz in -7..=7 {
-                let blk = host.block([center[0] + dx, center[1] + dy, center[2] + dz]);
-                if blk.is_empty()
-                    || blk == "minecraft:air"
-                    || blk == "minecraft:cave_air"
-                    || blk == "minecraft:dirt"
-                    || blk == "minecraft:grass_block"
-                    || blk == "minecraft:stone"
-                {
-                    continue;
-                }
-                if blk.ends_with("_bed") {
-                    bed_blocks += 1;
-                }
+    pos: [i32; 3],
+    seen: &mut HashSet<[i32; 3]>,
+    counts: &mut BTreeMap<String, usize>,
+    head_beds: &mut usize,
+    unknown_bed_blocks: &mut usize,
+) {
+    if !seen.insert(pos) {
+        return;
+    }
+    let blk = host.block(pos);
+    if is_air_like(&blk)
+        || blk == "minecraft:dirt"
+        || blk == "minecraft:grass_block"
+        || blk == "minecraft:stone"
+    {
+        return;
+    }
+    // Conteo exacto 1:1 de camas por cabecera (`Building.java`: `BedBlock.PART == BedPart.HEAD`).
+    if blk.ends_with("_bed") {
+        match host.block_property(pos, "part").as_deref() {
+            Some("head") => {
+                *head_beds += 1;
                 *counts.entry(blk).or_insert(0) += 1;
             }
+            Some("foot") => {}
+            _ => {
+                *unknown_bed_blocks += 1;
+            }
         }
+        return;
     }
-    // Cada cama vanilla ocupa 2 bloques (cabecera y pies): normalizar a número real de camas
-    let real_beds = bed_blocks.div_ceil(2);
-    if real_beds > 0 {
-        for (k, v) in counts.iter_mut() {
-            if k.ends_with("_bed") {
-                *v = (*v).div_ceil(2);
+    *counts.entry(blk).or_insert(0) += 1;
+}
+
+/// Escáner 1:1 de habitación cerrada por flood-fill (`Building.java` / `RoomPartitioner` / `FloorGeometry`).
+/// - En exteriores (sin techo): solo detecta edificios `grouped: true` (`town_center` campana, `graveyard` lápidas).
+/// - En interiores (con techo): expande BFS dentro de paredes y puertas (`MIN_ROOM_AREA = 4`, máx 256 celdas)
+///   sin atravesar paredes hacia casas vecinas, y cuenta camas exactas por `part=head`.
+fn scan_building_around(
+    host: &dyn Host,
+    start: [i32; 3],
+    catalog: &McaCatalog,
+) -> Result<(mca_core::village::BuildingTypeDef, usize, [i32; 3]), &'static str> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen: HashSet<[i32; 3]> = HashSet::new();
+    let mut head_beds = 0usize;
+    let mut unknown_bed_blocks = 0usize;
+
+    let Some(_start_ceil) = has_roof_above(host, start[0], start[1], start[2]) else {
+        // Exterior sin techo: solo estructuras exteriores oficiales (`grouped: true`: campana / cementerio)
+        for dy in -1..=4 {
+            for dx in -6..=6 {
+                for dz in -6..=6 {
+                    let pos = [start[0] + dx, start[1] + dy, start[2] + dz];
+                    let blk = host.block(pos);
+                    if blk == "minecraft:bell"
+                        || (blk.starts_with("mca:") && blk.ends_with("_headstone"))
+                    {
+                        *counts.entry(blk).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        if let Some(btype) = classify_building_filtered(&counts, &catalog.building_types, Some(true))
+        {
+            return Ok((btype, 0, start));
+        }
+        return Err("Debes estar dentro de un edificio cerrado con techo (o junto a una campana/cementerio).");
+    };
+
+    const MAX_RADIUS: i32 = 14;
+    const MAX_CELLS: usize = 256;
+    const MIN_ROOM_AREA: usize = 4;
+    const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+    let mut queue: VecDeque<[i32; 3]> = VecDeque::new();
+    let mut visited: HashSet<[i32; 3]> = HashSet::new();
+    queue.push_back(start);
+    visited.insert(start);
+
+    let mut open_sky_edges = 0usize;
+    let mut sum_x: i64 = 0;
+    let mut sum_z: i64 = 0;
+    let mut min_y: i32 = start[1];
+
+    while let Some([x, y, z]) = queue.pop_front() {
+        let ceil_y = has_roof_above(host, x, y, z).unwrap_or(y + 4).min(y + 6);
+        sum_x += x as i64;
+        sum_z += z as i64;
+        min_y = min_y.min(y);
+
+        // Registrar bloques interiores de esta columna desde el suelo hasta el techo
+        for by in y..ceil_y {
+            record_scanned_block(
+                host,
+                [x, by, z],
+                &mut seen,
+                &mut counts,
+                &mut head_beds,
+                &mut unknown_bed_blocks,
+            );
+        }
+
+        for (dx, dz) in DIRS {
+            let nx = x + dx;
+            let nz = z + dz;
+            if (nx - start[0]).abs() > MAX_RADIUS || (nz - start[2]).abs() > MAX_RADIUS {
+                continue;
+            }
+
+            // Registrar bloques perimetrales (mesas de trabajo, cofres, hornos, librerías, puertas, barrotes...)
+            // sin cruzar paredes ni contar camas fuera del techo.
+            for by in y..=(y + 2).min(ceil_y) {
+                let p = [nx, by, nz];
+                let nblk = host.block(p);
+                if nblk.ends_with("_bed") && has_roof_above(host, nx, by, nz).is_none() {
+                    continue;
+                }
+                record_scanned_block(
+                    host,
+                    p,
+                    &mut seen,
+                    &mut counts,
+                    &mut head_beds,
+                    &mut unknown_bed_blocks,
+                );
+            }
+
+            // Expandir solo por celdas transitables (puertas y paredes cortan el flood-fill;
+            // solo sube a `y + 1` por escaleras/losas para no colarse por ventanas abiertas).
+            let cur_blk = host.block([x, y, z]);
+            let can_step_up = cur_blk.ends_with("_stairs")
+                || cur_blk.ends_with("_slab")
+                || {
+                    let next_step = host.block([nx, y, nz]);
+                    next_step.ends_with("_stairs") || next_step.ends_with("_slab")
+                };
+            let candidate_ys: &[i32] = if can_step_up { &[y, y + 1, y - 1] } else { &[y, y - 1] };
+            for &ny in candidate_ys {
+                let npos = [nx, ny, nz];
+                if visited.contains(&npos) {
+                    break;
+                }
+                let floor_below = host.block([nx, ny - 1, nz]);
+                if is_air_like(&floor_below) {
+                    continue;
+                }
+                let b0 = host.block([nx, ny, nz]);
+                let b1 = host.block([nx, ny + 1, nz]);
+                if is_room_passable(&b0) && is_room_passable(&b1) {
+                    if has_roof_above(host, nx, ny, nz).is_some() {
+                        if visited.len() < MAX_CELLS {
+                            visited.insert(npos);
+                            queue.push_back(npos);
+                        }
+                    } else {
+                        open_sky_edges += 1;
+                    }
+                    break;
+                }
             }
         }
     }
-    let btype = classify_building(&counts, &catalog.building_types)?;
-    Some((btype, real_beds))
+
+    if visited.len() < MIN_ROOM_AREA {
+        return Err("La habitación es demasiado pequeña (mínimo 4 bloques interiores).");
+    }
+    if visited.len() >= MAX_CELLS {
+        return Err("El edificio es demasiado grande o no está cerrado (falta pared o puerta).");
+    }
+    if open_sky_edges > 6 {
+        return Err("El edificio está abierto al exterior (añade techo, paredes o puerta).");
+    }
+
+    let fallback_beds = unknown_bed_blocks.div_ceil(2);
+    if fallback_beds > 0 {
+        *counts.entry("minecraft:white_bed".to_owned()).or_insert(0) += fallback_beds;
+    }
+    let real_beds = head_beds + fallback_beds;
+
+    let n = visited.len() as i64;
+    let room_center = [(sum_x / n) as i32, min_y, (sum_z / n) as i32];
+    let Some(btype) = classify_building_filtered(&counts, &catalog.building_types, Some(false))
+    else {
+        return Err(
+            "Habitación cerrada sin bloques de edificio MCA (añade cama, cofres, yunque, horno, librerías, etc.).",
+        );
+    };
+    Ok((btype, real_beds, room_center))
 }
 
 impl McaMod {
@@ -2011,18 +2219,18 @@ impl McaMod {
                     };
                     scan_building_around(host, bpos, &cat)
                 };
-                if let Some((btype, beds)) = scanned {
-                    let (_, created) = village.upsert_building(&btype, bpos, beds);
-                    let verb = if created { "registrado" } else { "actualizado" };
-                    notice = Some(format!(
-                        "Edificio {verb}: {} ({beds} camas).",
-                        building_label_es(&btype.name)
-                    ));
-                } else {
-                    notice = Some(
-                        "No se detectó ningún edificio MCA aquí (necesitas camas, cofres, yunque/horno, etc.)."
-                            .to_owned(),
-                    );
+                match scanned {
+                    Ok((btype, beds, room_center)) => {
+                        let (_, created) = village.upsert_building(&btype, room_center, beds);
+                        let verb = if created { "registrado" } else { "actualizado" };
+                        notice = Some(format!(
+                            "Edificio {verb}: {} ({beds} camas).",
+                            building_label_es(&btype.name)
+                        ));
+                    }
+                    Err(reason) => {
+                        notice = Some(reason.to_owned());
+                    }
                 }
             }
             "tax_down" => {
@@ -4373,23 +4581,23 @@ impl Hooks for McaMod {
                 let mut vm = load_village_manager(host);
                 let village = vm.get_or_create_near(bpos, self.next_seed(player_id as u64));
                 self.sync_loaded_villagers_into_village(host, village);
-                if let Some((btype, beds)) = scanned {
-                    let (_, created) = village.upsert_building(&btype, bpos, beds);
-                    let verb = if created { "registrado" } else { "actualizado" };
-                    let vname = village.name.clone();
-                    save_village_manager(host, vm);
-                    host.tell(
-                        player_id,
-                        Text::literal(format!(
-                            "[MCA] Edificio {verb} en {vname}: {} ({beds} camas).",
-                            building_label_es(&btype.name)
-                        )),
-                    );
-                } else {
-                    host.tell(
-                        player_id,
-                        Text::literal("[MCA] No se detectó ningún edificio MCA alrededor de tu posición."),
-                    );
+                match scanned {
+                    Ok((btype, beds, room_center)) => {
+                        let (_, created) = village.upsert_building(&btype, room_center, beds);
+                        let verb = if created { "registrado" } else { "actualizado" };
+                        let vname = village.name.clone();
+                        save_village_manager(host, vm);
+                        host.tell(
+                            player_id,
+                            Text::literal(format!(
+                                "[MCA] Edificio {verb} en {vname}: {} ({beds} camas).",
+                                building_label_es(&btype.name)
+                            )),
+                        );
+                    }
+                    Err(reason) => {
+                        host.tell(player_id, Text::literal(format!("[MCA] {reason}")));
+                    }
                 }
             }
             McaCommand::VillageRename(new_name) => {
@@ -4426,6 +4634,25 @@ impl Hooks for McaMod {
             }
             McaCommand::VillageCollect => {
                 self.handle_blueprint_action(host, player_id, "collect", false);
+            }
+            McaCommand::VillageClear => {
+                let bpos = [
+                    event.player.position[0].floor() as i32,
+                    event.player.position[1].floor() as i32,
+                    event.player.position[2].floor() as i32,
+                ];
+                let mut vm = load_village_manager(host);
+                let village = vm.get_or_create_near(bpos, self.next_seed(player_id as u64));
+                let cleared = village.buildings.len();
+                village.buildings.clear();
+                let vname = village.name.clone();
+                save_village_manager(host, vm);
+                host.tell(
+                    player_id,
+                    Text::literal(format!(
+                        "[MCA] Limpiados {cleared} edificios escaneados en {vname}. Entra a cada casa y escanea de nuevo."
+                    )),
+                );
             }
             McaCommand::Help => {
                 host.tell(

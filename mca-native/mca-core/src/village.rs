@@ -242,9 +242,23 @@ pub fn classify_building(
     block_counts: &BTreeMap<String, usize>,
     building_types: &[BuildingTypeDef],
 ) -> Option<BuildingTypeDef> {
+    classify_building_filtered(block_counts, building_types, None)
+}
+
+/// Clasifica filtrando por edificios interiores (`Some(false)`) o exteriores agrupados (`Some(true)`).
+pub fn classify_building_filtered(
+    block_counts: &BTreeMap<String, usize>,
+    building_types: &[BuildingTypeDef],
+    grouped_filter: Option<bool>,
+) -> Option<BuildingTypeDef> {
     building_types
         .iter()
-        .filter(|bt| bt.name != "blocked" && bt.name != "building" && bt.matches_counts(block_counts))
+        .filter(|bt| {
+            bt.name != "blocked"
+                && bt.name != "building"
+                && grouped_filter.is_none_or(|g| bt.grouped == g)
+                && bt.matches_counts(block_counts)
+        })
         .max_by_key(|bt| (bt.priority, bt.blocks.values().sum::<usize>()))
         .cloned()
 }
@@ -395,7 +409,7 @@ impl Village {
         Rank::Outlaw
     }
 
-    /// Registra o actualiza un edificio escaneado (fusiona si ya hay uno a <= 6 bloques).
+    /// Registra o actualiza un edificio escaneado (fusiona si el centroide de la habitación está a <= 3 bloques).
     pub fn upsert_building(
         &mut self,
         btype: &BuildingTypeDef,
@@ -407,7 +421,7 @@ impl Village {
             let dx = b.center[0] - center[0];
             let dy = b.center[1] - center[1];
             let dz = b.center[2] - center[2];
-            dx * dx + dy * dy + dz * dz <= 36
+            dx * dx + dy * dy + dz * dz <= 9
         }) {
             existing.building_type = btype.name.clone();
             existing.center = center;
