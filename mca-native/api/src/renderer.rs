@@ -183,16 +183,31 @@ fn build_head_only_layer(base_grow: f32, include_hat: bool) -> LayerDefinition {
     LayerDefinition::create(mesh, 64, 64)
 }
 
-fn pose_humanoid(part: &mut ModelPart, mob: &NativeMobRender<'_>, head_scale: f32) {
+fn sleep_transform(facing: u8) -> ([f32; 2], f32) {
+    // Coincide 1:1 con `villager::sleep_pose` y `LivingEntityRenderer.setupRotations`
+    // (`step` apunta hacia la almohada; `yaw_y` rota la cabeza desde Norte -Z hacia `step`).
+    match facing {
+        1 => ([0.0, -1.0], 0.0),  // north (-Z)
+        2 => ([0.0, 1.0], 180.0), // south (+Z)
+        3 => ([-1.0, 0.0], 90.0), // west (-X)
+        _ => ([1.0, 0.0], -90.0), // east (+X)
+    }
+}
+
+fn pose_humanoid(part: &mut ModelPart, mob: &NativeMobRender<'_>, head_scale: f32, sleeping: bool) {
     part.reset_all_poses();
-    let head_y = mob.head_yaw.to_radians();
-    let head_x = mob.pitch.to_radians();
+    let head_y = if sleeping { 0.0 } else { mob.head_yaw.to_radians() };
+    let head_x = if sleeping { 0.0 } else { mob.pitch.to_radians() };
     if let Some(head) = part.get_child_mut("head") {
         head.y_rot = head_y;
         head.x_rot = head_x;
         head.x_scale = head_scale;
         head.y_scale = head_scale;
         head.z_scale = head_scale;
+    }
+
+    if sleeping {
+        return;
     }
 
     let swing = (mob.walk_position * 0.6662).cos() * 1.4 * mob.walk_speed;
@@ -215,11 +230,11 @@ fn pose_humanoid(part: &mut ModelPart, mob: &NativeMobRender<'_>, head_scale: f3
     }
 }
 
-fn pose_head_only(part: &mut ModelPart, mob: &NativeMobRender<'_>, head_scale: f32) {
+fn pose_head_only(part: &mut ModelPart, mob: &NativeMobRender<'_>, head_scale: f32, sleeping: bool) {
     part.reset_all_poses();
     if let Some(head) = part.get_child_mut("head") {
-        head.y_rot = mob.head_yaw.to_radians();
-        head.x_rot = mob.pitch.to_radians();
+        head.y_rot = if sleeping { 0.0 } else { mob.head_yaw.to_radians() };
+        head.x_rot = if sleeping { 0.0 } else { mob.pitch.to_radians() };
         head.x_scale = head_scale;
         head.y_scale = head_scale;
         head.z_scale = head_scale;
@@ -280,16 +295,24 @@ pub fn render_villager(
     };
     let hair_tint = apply_hurt_tint(base_hair, mob.hurt_time);
 
+    let is_sleeping = data.sleeping_facing.is_some();
+
     let mut skin_part = if slim {
         tpl.slim_skin.clone()
     } else {
         tpl.wide_skin.clone()
     };
-    pose_humanoid(&mut skin_part, mob, head_s);
+    pose_humanoid(&mut skin_part, mob, head_s, is_sleeping);
 
     draw.push();
-    // Caída lateral al morir (LivingEntityRenderer).
-    if mob.death_time > 0 {
+    if let Some(facing) = data.sleeping_facing {
+        let (step, yaw_y) = sleep_transform(facing);
+        let head_offset = (1.62 * sy - 0.1).max(0.4);
+        draw.rotate_about([0.0, 1.0, 0.0], mob.body_yaw, [0.0, 0.0, 0.0]);
+        draw.translate([-step[0] * head_offset, 0.0, -step[1] * head_offset]);
+        draw.rotate_about([0.0, 1.0, 0.0], yaw_y, [0.0, 0.0, 0.0]);
+        draw.rotate_about([1.0, 0.0, 0.0], -90.0, [0.0, 0.0, 0.0]);
+    } else if mob.death_time > 0 {
         let f = ((mob.death_time as f32 - 1.0 + mob.partial) / 20.0 * 1.6)
             .clamp(0.0, 1.0)
             .sqrt();
@@ -306,11 +329,12 @@ pub fn render_villager(
         return false;
     }
 
-    // 2. Cara y ojos: esclerótica/cejas en blanco + iris mendeliano (soporta HETEROCHROMIA 2 colores y ALBINISM).
-    let blinking = ((mob.age as i32).wrapping_add((mob.id as i32).wrapping_mul(17))).rem_euclid(90) < 3;
+    // 2. Cara y ojos: esclerótica/cejas en blanco + iris mendeliano (ojos cerrados al dormir).
+    let blinking = is_sleeping
+        || ((mob.age as i32).wrapping_add((mob.id as i32).wrapping_mul(17))).rem_euclid(90) < 3;
     let face_sclera = data.face_sclera_sprite(blinking);
     let mut face_part = tpl.face_head.clone();
-    pose_head_only(&mut face_part, mob, head_s);
+    pose_head_only(&mut face_part, mob, head_s, is_sleeping);
     let _ = host.draw_model_part(draw, &face_part, &face_sclera, white_tint);
     if let Some(face_iris) = data.face_iris_sprite(blinking) {
         let rainbow_eyes = data.traits.contains(&Trait::RainbowEyes);
@@ -326,7 +350,7 @@ pub fn render_villager(
         };
         if right_rgb != left_rgb {
             let mut r_part = tpl.face_head_right.clone();
-            pose_head_only(&mut r_part, mob, head_s);
+            pose_head_only(&mut r_part, mob, head_s, is_sleeping);
             let _ = host.draw_model_part(
                 draw,
                 &r_part,
@@ -334,7 +358,7 @@ pub fn render_villager(
                 apply_hurt_tint(right_rgb, mob.hurt_time),
             );
             let mut l_part = tpl.face_head_left.clone();
-            pose_head_only(&mut l_part, mob, head_s);
+            pose_head_only(&mut l_part, mob, head_s, is_sleeping);
             let _ = host.draw_model_part(
                 draw,
                 &l_part,
@@ -354,7 +378,7 @@ pub fn render_villager(
     } else {
         tpl.wide_clothing.clone()
     };
-    pose_humanoid(&mut clothing_part, mob, head_s);
+    pose_humanoid(&mut clothing_part, mob, head_s, is_sleeping);
     let _ = host.draw_model_part(draw, &clothing_part, &clothing_sprite, white_tint);
 
     // 4. Capas de cabello sobre el modelo humanoide completo (cabeza, hat, nuca y pelo largo en espalda).
@@ -365,7 +389,7 @@ pub fn render_villager(
         } else {
             tpl.wide_hair.clone()
         };
-        pose_humanoid(&mut hair_part, mob, head_s);
+        pose_humanoid(&mut hair_part, mob, head_s, is_sleeping);
         for sprite in &hair_sprites {
             let _ = host.draw_model_part(draw, &hair_part, sprite, hair_tint);
         }
@@ -384,7 +408,7 @@ pub fn submit_grim_reaper(
 ) -> bool {
     let tpl = templates();
     let mut part = tpl.wide_clothing.clone();
-    pose_humanoid(&mut part, mob, 1.0);
+    pose_humanoid(&mut part, mob, 1.0, false);
     // Brazos alzados en actitud espectral
     if let Some(arm) = part.get_child_mut("left_arm") {
         arm.x_rot -= 0.75;

@@ -283,6 +283,8 @@ struct McaMod {
     active_nav_targets: RwLock<HashMap<u32, NavTarget>>,
     /// Todos los aldeanos MCA actualmente cargados en el mundo (para sincronizar residentes de aldeas).
     loaded_villagers: RwLock<HashSet<u32>>,
+    /// Último estado de sueño sincronizado por aldeano (`1=north, 2=south, 3=west, 4=east`, `None`=despierto).
+    sleeping_states: RwLock<HashMap<u32, Option<u8>>>,
     /// Mobs vivos rastreados (`entity_id -> kind`) para caza (`Hunt`) y combate de guardias (`Guard`).
     tracked_mobs: RwLock<HashMap<u32, String>>,
     /// Caché cliente de aldeanos visibles para render humanoide 64x64.
@@ -376,6 +378,31 @@ fn read_vanilla_profession(host: &mut dyn Host, entity_id: u32) -> Option<String
         return None;
     };
     Some(normalize_profession(&prof.to_string_lossy()))
+}
+
+/// Detecta si un aldeano está en pose `sleeping` y devuelve la orientación de su cama
+/// (`1=north`, `2=south`, `3=west`, `4=east`) igual que `villager::bed_facing_code`.
+fn detect_sleeping_facing(host: &dyn Host, entity_id: u32) -> Option<u8> {
+    let ent_ref = host.entity(entity_id)?;
+    if host.entity_pose(ent_ref) != Some("sleeping") {
+        return None;
+    }
+    let pos = host.entity_position(ent_ref)?;
+    let bx = pos[0].floor() as i32;
+    let by = pos[1].floor() as i32;
+    let bz = pos[2].floor() as i32;
+    for dy in [0, -1, 1] {
+        let p = [bx, by + dy, bz];
+        if host.block(p).ends_with("_bed") {
+            return Some(match host.block_property(p, "facing").as_deref() {
+                Some("north") => 1,
+                Some("south") => 2,
+                Some("west") => 3,
+                _ => 4,
+            });
+        }
+    }
+    Some(1)
 }
 
 fn named_stack(item_id: &str, label: &str) -> ItemStack {
@@ -1214,9 +1241,11 @@ impl McaMod {
     }
 
     fn broadcast_villager_snapshot(&self, host: &mut dyn Host, entity_id: u32, data: &VillagerData) {
+        let mut villager = data.clone();
+        villager.sleeping_facing = detect_sleeping_facing(host, entity_id);
         let snap = ServerToClient::VillagerSnapshot {
             entity_id,
-            villager: data.clone(),
+            villager,
         };
         if let Ok(bytes) = encode_message(&snap) {
             for p in host.server_players() {
@@ -2815,6 +2844,9 @@ impl Hooks for McaMod {
         if let Ok(mut loaded) = self.loaded_villagers.write() {
             loaded.remove(&event.entity);
         }
+        if let Ok(mut sleep) = self.sleeping_states.write() {
+            sleep.remove(&event.entity);
+        }
         if let Ok(mut reapers) = self.active_reapers.write()
             && reapers.remove(&event.entity).is_some()
             && reapers.is_empty()
@@ -2850,11 +2882,16 @@ impl Hooks for McaMod {
         if !is_mca_villager_kind(event.kind) {
             return;
         }
-        let Some(data) =
+        let Some(mut data) =
             self.ensure_villager_data(host, event.entity, event.kind, event.uuid as u64)
         else {
             return;
         };
+        let sleep_facing = detect_sleeping_facing(host, event.entity);
+        data.sleeping_facing = sleep_facing;
+        if let Ok(mut sleep) = self.sleeping_states.write() {
+            sleep.insert(event.entity, sleep_facing);
+        }
         let snapshot = ServerToClient::VillagerSnapshot {
             entity_id: event.entity,
             villager: data,
@@ -4273,6 +4310,43 @@ impl Hooks for McaMod {
                     self.broadcast_villager_snapshot(host, eid, &data);
                 } else {
                     let _ = VILLAGER_DATA.set(host, holder, data);
+                }
+            }
+        }
+
+        // 3b. Sincronizar estado de sueño (acostado en cama) hacia clientes PC y Starling Android cada 10 ticks
+        if now % 10 == 0 {
+            let loaded: Vec<u32> = self
+                .loaded_villagers
+                .read()
+                .ok()
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
+            for eid in loaded {
+                let cur = detect_sleeping_facing(host, eid);
+                let prev = self
+                    .sleeping_states
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&eid).copied())
+                    .flatten();
+                let had_entry = self
+                    .sleeping_states
+                    .read()
+                    .ok()
+                    .is_some_and(|m| m.contains_key(&eid));
+                if !had_entry || prev != cur {
+                    if let Ok(mut m) = self.sleeping_states.write() {
+                        m.insert(eid, cur);
+                    }
+                    if had_entry || cur.is_some() {
+                        if let Ok(Some(mut data)) =
+                            VILLAGER_DATA.get_existing(host, Holder::Entity(eid))
+                        {
+                            data.sleeping_facing = cur;
+                            self.broadcast_villager_snapshot(host, eid, &data);
+                        }
+                    }
                 }
             }
         }

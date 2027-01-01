@@ -790,6 +790,9 @@ pub struct VillagerData {
     /// Inventario persistente de 27 slots (herramientas, armas y botín recolectado).
     #[serde(default)]
     pub inventory: Vec<Option<StoredStack>>,
+    /// Dirección de cama mientras duerme (`1=north`, `2=south`, `3=west`, `4=east`), `None` si está despierto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeping_facing: Option<u8>,
 }
 
 fn default_schema() -> u16 {
@@ -831,6 +834,7 @@ impl Default for VillagerData {
             chore_owner: None,
             is_guard: false,
             inventory: Vec::new(),
+            sleeping_facing: None,
         }
     }
 }
@@ -904,6 +908,7 @@ impl VillagerData {
             chore_owner: None,
             is_guard: false,
             inventory: Vec::new(),
+            sleeping_facing: None,
         }
     }
 
