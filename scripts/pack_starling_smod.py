@@ -58,7 +58,10 @@ impl<'a> UiHost<'a> {
     }
 
     fn gui_nine_slice(&mut self, _batch: &mut HudBatch, sprite: &str, rect: [f32; 4], tint: u32) {
-        let _ = self.draw.sprite_whole(sprite, rect, Some(tint));
+        // Sunrise resuelve sprites del atlas GUI por id sin prefijo `gui/sprites/`
+        // (ej. `"widget/button"`, `"widget/button_highlighted"`, `"widget/button_disabled"`).
+        let key = sprite.strip_prefix("gui/sprites/").unwrap_or(sprite);
+        self.draw.gui_nine_slice(key, rect, tint);
     }
 
     fn sprite(

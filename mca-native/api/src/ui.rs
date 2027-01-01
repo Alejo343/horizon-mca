@@ -120,10 +120,11 @@ struct McaButtonRect {
 }
 
 fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButtonRect> {
-    let [rx, ry, rw, _rh] = screen_rect;
-    let right_x = rx + rw - 92.0;
-    let top_y = ry + 10.0;
-    let bw = 82.0;
+    let [rx, ry, rw, rh] = screen_rect;
+    let bw = 88.0;
+    let right_x = rx + rw - (bw + 6.0);
+    // Dejar margen superior para no solaparse con el botón táctil "Back" de Starling Android.
+    let top_y = ry + if rh >= 220.0 { 28.0 } else { 18.0 };
     let mut out = Vec::new();
 
     match state.page {
@@ -332,7 +333,7 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
         }
         ScreenPage::Blueprint => {
             let cx = rx + rw * 0.5;
-            let cy = ry + _rh * 0.5;
+            let cy = ry + rh * 0.5;
             let panel_w = 276.0;
             let panel_h = 184.0;
             let bx = (cx - panel_w * 0.5).floor();
@@ -376,7 +377,7 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
         }
         ScreenPage::Destiny => {
             let cx = rx + rw * 0.5;
-            let cy = ry + _rh * 0.5;
+            let cy = ry + rh * 0.5;
             let bw_d = 180.0;
             let bx = (cx - bw_d * 0.5).floor();
             let gender_lbl = match state.destiny.as_ref().map(|d| d.gender) {
@@ -610,17 +611,36 @@ pub fn render_interact_screen(
                         host.text(batch, line, [bx + 12.0, body_y + (idx as f32) * 16.0], *col, true);
                     }
                     let tip = "Construye casas/talleres y pulsa 'Escanear aqui' para registrarlos";
-                    host.text(batch, tip, [bx + 10.0, by + panel_h - 26.0], 0x90A0B8, false);
+                    let tip_lines = wrap_lines(host, tip, panel_w - 20.0, 2);
+                    let tip_base_y = by + panel_h - 16.0 - (tip_lines.len() as f32) * 10.0;
+                    for (idx, tline) in tip_lines.iter().enumerate() {
+                        let tw_line = host.text_width(tline);
+                        host.text(
+                            batch,
+                            tline,
+                            [cx - tw_line * 0.5, tip_base_y + (idx as f32) * 10.0],
+                            0x90A0B8,
+                            false,
+                        );
+                    }
                 }
                 1 => {
                     if bp.buildings.is_empty() {
-                        host.text(
-                            batch,
+                        let empty_lines = wrap_lines(
+                            host,
                             "Ningun edificio escaneado aun. Pulsa 'Escanear aqui'.",
-                            [bx + 12.0, body_y + 8.0],
-                            0xC8D4F0,
-                            true,
+                            panel_w - 24.0,
+                            2,
                         );
+                        for (idx, line) in empty_lines.iter().enumerate() {
+                            host.text(
+                                batch,
+                                line,
+                                [bx + 12.0, body_y + 8.0 + (idx as f32) * 11.0],
+                                0xC8D4F0,
+                                true,
+                            );
+                        }
                     } else {
                         for (idx, (label, pos, beds, color)) in bp.buildings.iter().take(9).enumerate() {
                             let y = body_y + (idx as f32) * 13.0;
@@ -834,8 +854,8 @@ pub fn render_interact_screen(
     if state.page == ScreenPage::FamilyTree {
         let cx = rx + rw * 0.5;
         let cy = ry + rh * 0.5;
-        let bw = 236.0;
-        let bh = 138.0;
+        let bw = 248.0;
+        let bh = 148.0;
         let bx = (cx - bw * 0.5).floor();
         let by = (cy - bh * 0.5).floor();
         host.fill(batch, [bx, by, bw, bh], 0xCC0E_1018);
@@ -887,8 +907,18 @@ pub fn render_interact_screen(
                 );
             }
             let tip = "Usa /mca family o el libro Arbol familiar para ver el tuyo";
-            let tip_w = host.text_width(tip);
-            host.text(batch, tip, [cx - tip_w * 0.5, by + bh - 16.0], 0x8C96AE, false);
+            let tip_lines = wrap_lines(host, tip, bw - 20.0, 2);
+            let tip_base_y = by + bh - 6.0 - (tip_lines.len() as f32) * 10.0;
+            for (idx, tline) in tip_lines.iter().enumerate() {
+                let tip_w = host.text_width(tline);
+                host.text(
+                    batch,
+                    tline,
+                    [cx - tip_w * 0.5, tip_base_y + (idx as f32) * 10.0],
+                    0x8C96AE,
+                    false,
+                );
+            }
         } else {
             let loading = "Cargando arbol familiar...";
             let lw = host.text_width(loading);
