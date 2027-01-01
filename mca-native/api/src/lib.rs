@@ -25,10 +25,10 @@ use horizon_client::mod_api::{
     BlockPlaceEvent, Compound, EntityJoinLevelEvent, EntityLeaveLevelEvent, Flow, FrameEvent,
     Holder, Hooks, Host, InteractEntityEvent, ItemStack, LivingDeathEvent, MenuClickedEvent,
     MenuClosedEvent, MobSubmitEvent, NativeBlockEdit, NativeBlockRun, NativeBossBar, NativeCommand,
-    NativeReloadListener, NetFromClientEvent, NetFromServerEvent, ParticleOptions, ParticleType,
-    PerformCommandEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerStartTrackingEvent,
-    PlayerStopTrackingEvent, RegisterCommandsEvent, ScreenKeyPressedPreEvent,
-    ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, ServerReloadListenerApplyEvent,
+    NativeCriterion, NativeReloadListener, NetFromClientEvent, NetFromServerEvent, ParticleOptions,
+    ParticleType, PerformCommandEvent, PlayerAdvancementProgressEvent, PlayerLoggedInEvent,
+    PlayerLoggedOutEvent, PlayerStartTrackingEvent, PlayerStopTrackingEvent,
+    RegisterCommandsEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, ServerReloadListenerApplyEvent,
     StackData, Tag, Text, TickEvent, UseItemEvent, UseItemOnEvent,
 };
 use mca_core::catalog::{McaCatalog, Rng64};
@@ -239,6 +239,27 @@ struct NavTarget {
     last_path_tick: u64,
 }
 
+/// Evento de logro oficial MCA diferido a `tick()` para que `host.trigger_criterion`
+/// siempre encuentre al jugador fuera de `acting_player`.
+#[derive(Clone, Debug)]
+enum PendingAdvancement {
+    Generic(&'static str),
+    Hearts {
+        hearts: i32,
+        increase: i32,
+        source: &'static str,
+    },
+    Baby {
+        count: i32,
+    },
+    Family {
+        children: i32,
+        grandchildren: i32,
+    },
+    ChildAgeState(&'static str),
+    Rank(&'static str),
+}
+
 #[derive(Default)]
 struct McaMod {
     next_nonce: AtomicU64,
@@ -285,6 +306,8 @@ struct McaMod {
     loaded_villagers: RwLock<HashSet<u32>>,
     /// Último estado de sueño sincronizado por aldeano (`1=north, 2=south, 3=west, 4=east`, `None`=despierto).
     sleeping_states: RwLock<HashMap<u32, Option<u8>>>,
+    /// Cola diferida de criterios de logros oficiales MCA (`data/mca/advancement/*.json`) drenada en `tick()`.
+    pending_advancements: Mutex<Vec<(u128, PendingAdvancement)>>,
     /// Mobs vivos rastreados (`entity_id -> kind`) para caza (`Hunt`) y combate de guardias (`Guard`).
     tracked_mobs: RwLock<HashMap<u32, String>>,
     /// Caché cliente de aldeanos visibles para render humanoide 64x64.
@@ -1013,6 +1036,113 @@ impl McaMod {
         }
     }
 
+    fn queue_advancement(&self, player_uuid: u128, adv: PendingAdvancement) {
+        if let Ok(mut q) = self.pending_advancements.lock() {
+            q.push((player_uuid, adv));
+        }
+    }
+
+    fn queue_rank_advancements(&self, player_uuid: u128, rank: Rank) {
+        if rank.is_at_least(Rank::Merchant) {
+            self.queue_advancement(player_uuid, PendingAdvancement::Rank("merchant"));
+        }
+        if rank.is_at_least(Rank::Noble) {
+            self.queue_advancement(player_uuid, PendingAdvancement::Rank("noble"));
+        }
+        if rank.is_at_least(Rank::Mayor) {
+            self.queue_advancement(player_uuid, PendingAdvancement::Rank("mayor"));
+        }
+        if rank.is_at_least(Rank::Monarch) {
+            self.queue_advancement(player_uuid, PendingAdvancement::Rank("monarch"));
+        }
+    }
+
+    fn flush_pending_advancements(&self, host: &mut dyn Host) {
+        let batch: Vec<(u128, PendingAdvancement)> = {
+            if let Ok(mut q) = self.pending_advancements.lock() {
+                if q.is_empty() {
+                    return;
+                }
+                std::mem::take(&mut *q)
+            } else {
+                return;
+            }
+        };
+        for (uuid, adv) in batch {
+            match adv {
+                PendingAdvancement::Generic(event_name) => {
+                    let test = |c: &NativeCriterion<'_>| {
+                        c.conditions["event"].as_str() == Some(event_name)
+                    };
+                    let _ = host.trigger_criterion(uuid, "mca:generic_event", &test);
+                }
+                PendingAdvancement::Hearts {
+                    hearts,
+                    increase,
+                    source,
+                } => {
+                    let test = |c: &NativeCriterion<'_>| {
+                        if let Some(src) = c.conditions["source"].as_str()
+                            && src != source
+                        {
+                            return false;
+                        }
+                        if let Some(min_h) = c.conditions["hearts"]["min"].as_i64()
+                            && (hearts as i64) < min_h
+                        {
+                            return false;
+                        }
+                        if let Some(min_inc) = c.conditions["increase"]["min"].as_i64()
+                            && (increase as i64) < min_inc
+                        {
+                            return false;
+                        }
+                        true
+                    };
+                    let _ = host.trigger_criterion(uuid, "mca:hearts", &test);
+                }
+                PendingAdvancement::Baby { count } => {
+                    let test = |c: &NativeCriterion<'_>| {
+                        let req = c.conditions["count"].as_i64().unwrap_or(1);
+                        (count as i64) >= req
+                    };
+                    let _ = host.trigger_criterion(uuid, "mca:baby", &test);
+                }
+                PendingAdvancement::Family {
+                    children,
+                    grandchildren,
+                } => {
+                    let test = |c: &NativeCriterion<'_>| {
+                        if let Some(min_c) = c.conditions["children"]["min"].as_i64()
+                            && (children as i64) < min_c
+                        {
+                            return false;
+                        }
+                        if let Some(min_g) = c.conditions["grandchildren"]["min"].as_i64()
+                            && (grandchildren as i64) < min_g
+                        {
+                            return false;
+                        }
+                        true
+                    };
+                    let _ = host.trigger_criterion(uuid, "mca:family", &test);
+                }
+                PendingAdvancement::ChildAgeState(state_str) => {
+                    let test = |c: &NativeCriterion<'_>| {
+                        c.conditions["state"].as_str() == Some(state_str)
+                    };
+                    let _ = host.trigger_criterion(uuid, "mca:child_age_state_change", &test);
+                }
+                PendingAdvancement::Rank(rank_str) => {
+                    let test = |c: &NativeCriterion<'_>| {
+                        c.conditions["rank"].as_str() == Some(rank_str)
+                    };
+                    let _ = host.trigger_criterion(uuid, "mca:rank", &test);
+                }
+            }
+        }
+    }
+
     fn sync_tracking_sets(&self, entity_id: u32, data: &VillagerData) {
         if let Ok(mut loaded) = self.loaded_villagers.write() {
             loaded.insert(entity_id);
@@ -1314,6 +1444,15 @@ impl McaMod {
         self.sync_villager_into_village(host, entity_id, &data, Some(&viewer));
         let hearts = data.hearts_for(&viewer);
         let relationship = data.relationship_for(&viewer);
+        self.queue_advancement(player_uuid, PendingAdvancement::Generic("root"));
+        self.queue_advancement(
+            player_uuid,
+            PendingAdvancement::Hearts {
+                hearts,
+                increase: out.hearts_delta,
+                source: "talk",
+            },
+        );
 
         self.emit_reaction_fx(
             host,
@@ -1665,7 +1804,25 @@ impl McaMod {
 
                 data.last_procreate_tick = now;
                 let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                let total_children = {
+                    let tree = load_family_tree(host);
+                    tree.nodes.get(&p_node).map(|n| n.children.len()).unwrap_or(0) as i32
+                        + pf.babies.len() as i32
+                };
                 save_player_family(host, player_uuid, pf);
+                self.queue_advancement(
+                    player_uuid,
+                    PendingAdvancement::Baby {
+                        count: given_labels.len() as i32,
+                    },
+                );
+                self.queue_advancement(
+                    player_uuid,
+                    PendingAdvancement::Family {
+                        children: total_children,
+                        grandchildren: 0,
+                    },
+                );
 
                 self.emit_reaction_fx(host, player_uuid, villager_pos, true, false, 15, true, false);
                 let speech = if given_labels.len() == 2 {
@@ -1814,9 +1971,19 @@ impl McaMod {
 
                 let _ = VILLAGER_DATA.set(host, holder, data.clone());
                 self.sync_villager_into_village(host, entity_id, &data, Some(&viewer));
+                self.queue_advancement(player_uuid, PendingAdvancement::Generic("root"));
+                self.queue_advancement(
+                    player_uuid,
+                    PendingAdvancement::Hearts {
+                        hearts: data.hearts_for(&viewer),
+                        increase: outcome.hearts_delta,
+                        source: "gift",
+                    },
+                );
 
                 // Registrar matrimonio en `FamilyTree` + `PlayerFamilyData`
                 if outcome.married_now {
+                    self.queue_advancement(player_uuid, PendingAdvancement::Generic("marriage"));
                     let v_uuid = villager_uuid_hex(host, entity_id);
                     let p_node = FamilyTree::player_node_id(&viewer);
                     let v_node = FamilyTree::villager_node_id(&v_uuid);
@@ -1971,6 +2138,7 @@ impl McaMod {
                 if chore != Chore::None {
                     data.move_state = MoveState::Move;
                     data.follow_player = None;
+                    self.queue_advancement(player_uuid, PendingAdvancement::Generic("chores"));
                 }
                 let _ = VILLAGER_DATA.set(host, holder, data.clone());
                 self.sync_tracking_sets(entity_id, &data);
@@ -2308,6 +2476,8 @@ impl McaMod {
             };
             village.rank_for(&viewer, &cat.rank_tasks, &adv)
         };
+        self.queue_advancement(player_uuid, PendingAdvancement::Generic("root"));
+        self.queue_rank_advancements(player_uuid, rank);
 
         let mut notice: Option<String> = None;
         match action {
@@ -2670,6 +2840,7 @@ impl McaMod {
                 pf.completed_advancements
                     .insert(ADVANCEMENT_GRIM_REAPER.to_owned());
                 save_player_family(host, p.uuid, pf);
+                self.queue_advancement(p.uuid, PendingAdvancement::Generic("killGrimReaper"));
                 if !gave_scythe {
                     let stack = ItemStack::new("mca:scythe", 1);
                     if host.give_stack(p.uuid, stack).is_some() {
@@ -2874,6 +3045,31 @@ impl Hooks for McaMod {
         }
     }
 
+    fn player_advancement_progress(
+        &self,
+        host: &mut dyn Host,
+        event: &mut PlayerAdvancementProgressEvent<'_>,
+    ) {
+        if !event.advancement.starts_with("mca:") {
+            return;
+        }
+        let mut pf = load_player_family(host, event.player);
+        if event.granted {
+            if pf.completed_advancements.insert(event.advancement.to_owned()) {
+                save_player_family(host, event.player, pf);
+            }
+        } else {
+            let removed = pf.completed_advancements.remove(event.advancement);
+            let removed_legacy = event.advancement == ADVANCEMENT_GRIM_REAPER
+                && pf
+                    .completed_advancements
+                    .remove("mca:adventure/grim_reaper");
+            if removed || removed_legacy {
+                save_player_family(host, event.player, pf);
+            }
+        }
+    }
+
     fn player_start_tracking(
         &self,
         host: &mut dyn Host,
@@ -3004,6 +3200,10 @@ impl Hooks for McaMod {
                 match gm.start_resurrection(event.pos, true) {
                     Ok(vname) => {
                         save_graveyard_manager(host, gm);
+                        self.queue_advancement(
+                            player.uuid,
+                            PendingAdvancement::Generic("staffOfLife"),
+                        );
                         if player.game_mode != 1 {
                             let _ = host.take_items("mca:staff_of_life", 1);
                         }
@@ -3037,6 +3237,10 @@ impl Hooks for McaMod {
                             pf.scythe_has_soul = false;
                             save_player_family(host, player.uuid, pf);
                             save_graveyard_manager(host, gm);
+                            self.queue_advancement(
+                                player.uuid,
+                                PendingAdvancement::Generic("scytheRevive"),
+                            );
                             let _ = host.summon(
                                 "minecraft:overworld",
                                 "minecraft:lightning_bolt",
@@ -3130,6 +3334,10 @@ impl Hooks for McaMod {
                     if !pf.scythe_has_soul {
                         pf.scythe_has_soul = true;
                         save_player_family(host, att_uuid, pf);
+                        self.queue_advancement(
+                            att_uuid,
+                            PendingAdvancement::Generic("scytheKill"),
+                        );
                         let _ = host.play_sound_to(
                             att_uuid,
                             "minecraft:block.bell.resonate",
@@ -3574,6 +3782,9 @@ impl Hooks for McaMod {
 
     fn tick(&self, host: &mut dyn Host, _event: &mut TickEvent) {
         let now = self.server_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+
+        // 0. Disparar logros oficiales MCA diferidos (fuera de `acting_player`, con toasts y recompensas reales)
+        self.flush_pending_advancements(host);
 
         // 1. Abrir menús cofre diferidos (Starling Android)
         let pending: Vec<PendingChestOpen> = {
@@ -4308,6 +4519,24 @@ impl Hooks for McaMod {
                     self.sync_tracking_sets(eid, &data);
                     let _ = VILLAGER_DATA.set(host, holder, data.clone());
                     self.broadcast_villager_snapshot(host, eid, &data);
+                    let adv_state = match st {
+                        AgeStage::Child => Some("CHILD"),
+                        AgeStage::Adult => Some("ADULT"),
+                        _ => None,
+                    };
+                    if let Some(st_name) = adv_state {
+                        for p in host.server_players() {
+                            let pnode = FamilyTree::player_node_id(&uuid_hex(p.uuid));
+                            if data.father_id.as_deref() == Some(pnode.as_str())
+                                || data.mother_id.as_deref() == Some(pnode.as_str())
+                            {
+                                self.queue_advancement(
+                                    p.uuid,
+                                    PendingAdvancement::ChildAgeState(st_name),
+                                );
+                            }
+                        }
+                    }
                 } else {
                     let _ = VILLAGER_DATA.set(host, holder, data);
                 }

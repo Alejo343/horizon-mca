@@ -25,7 +25,7 @@ pub const REAPER_REST_COOLDOWN: i32 = 1000;
 pub const REAPER_MAX_HEAL_STAGES: u32 = 5;
 pub const REAPER_MAX_HEAL_TICKS: u32 = 400;
 pub const STAFF_OF_LIFE_MAX_USES: u32 = 5;
-pub const ADVANCEMENT_GRIM_REAPER: &str = "mca:adventure/grim_reaper";
+pub const ADVANCEMENT_GRIM_REAPER: &str = "mca:adventure/kill_grim_reaper";
 pub const GRAVE_SEARCH_RADIUS: f64 = 128.0;
 
 /// Comprueba si un bloque corresponde al tag `#mca:tombstones`.
