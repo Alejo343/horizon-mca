@@ -291,6 +291,26 @@ pub fn format_mca_placeholders(raw: &str, player_name: &str, villager_name: &str
         .replace("%s", player_name)
 }
 
+/// Oferta oficial de comercio de Cultista o Aventurero (`data/mca/villager_trade/*.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecialTradeOffer {
+    pub id: String,
+    pub profession: String,
+    pub wants_item: String,
+    pub wants_count: u32,
+    pub gives_item: String,
+    pub gives_count: u32,
+    pub max_uses: u32,
+    pub xp: u32,
+}
+
+/// Punto clave de horario diario de aldeanos MCA (`data/mca/timeline/villager_schedules.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleKeyframe {
+    pub ticks: i64,
+    pub activity: String,
+}
+
 /// Estadísticas de carga del catálogo MCA para `/mca stats`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogStats {
@@ -318,6 +338,10 @@ pub struct McaCatalog {
     pub lang: McaLangBank,
     pub building_types: Vec<BuildingTypeDef>,
     pub rank_tasks: BTreeMap<Rank, Vec<RankTaskDef>>,
+    /// Tradeos oficiales cargados desde `data/mca/villager_trade/` (`"cultist"` / `"adventurer"`).
+    pub special_trades: BTreeMap<String, Vec<SpecialTradeOffer>>,
+    /// Horarios oficiales cargados desde `data/mca/timeline/villager_schedules.json`.
+    pub schedules: BTreeMap<String, Vec<ScheduleKeyframe>>,
 }
 
 const FALLBACK_MALE_NAMES: &[&str] = &[
@@ -693,6 +717,134 @@ impl McaCatalog {
         self.lang.load(files);
     }
 
+    /// Carga los tradeos exclusivos de Cultistas y Aventureros (`data/mca/villager_trade/`).
+    pub fn load_villager_trades(&mut self, files: &[(String, Value)]) {
+        let mut by_prof: BTreeMap<String, Vec<SpecialTradeOffer>> = BTreeMap::new();
+        for (raw_id, value) in files {
+            let Some(obj) = value.as_object() else {
+                continue;
+            };
+            let prof = if raw_id.contains("cultist") {
+                "cultist"
+            } else if raw_id.contains("adventurer") {
+                "adventurer"
+            } else {
+                continue;
+            };
+            let Some(wants) = obj.get("wants").and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(gives) = obj.get("gives").and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(wants_item) = wants.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(gives_item) = gives.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let wants_count = wants
+                .get("count")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+                .unwrap_or(1)
+                .clamp(1, 64) as u32;
+            let gives_count = gives
+                .get("count")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+                .unwrap_or(1)
+                .clamp(1, 64) as u32;
+            let max_uses = obj
+                .get("max_uses")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+                .unwrap_or(1) as u32;
+            let xp = obj
+                .get("xp")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+                .unwrap_or(1) as u32;
+            by_prof
+                .entry(prof.to_owned())
+                .or_default()
+                .push(SpecialTradeOffer {
+                    id: raw_id.clone(),
+                    profession: prof.to_owned(),
+                    wants_item: wants_item.to_owned(),
+                    wants_count,
+                    gives_item: gives_item.to_owned(),
+                    gives_count,
+                    max_uses,
+                    xp,
+                });
+        }
+        for list in by_prof.values_mut() {
+            list.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        self.special_trades = by_prof;
+    }
+
+    /// Devuelve las ofertas de comercio para una profesión especial (`mca:cultist` o `mca:adventurer`).
+    pub fn special_trades_for(&self, profession: &str) -> &[SpecialTradeOffer] {
+        let key = profession
+            .strip_prefix("mca:")
+            .or_else(|| profession.strip_prefix("minecraft:"))
+            .unwrap_or(profession);
+        self.special_trades
+            .get(key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Carga los horarios oficiales de MCA (`data/mca/timeline/villager_schedules.json`).
+    pub fn load_schedules(&mut self, files: &[(String, Value)]) {
+        let mut out: BTreeMap<String, Vec<ScheduleKeyframe>> = BTreeMap::new();
+        for (_id, value) in files {
+            let Some(tracks) = value.get("tracks").and_then(Value::as_object) else {
+                continue;
+            };
+            for (track_name, track_val) in tracks {
+                let Some(keyframes) = track_val.get("keyframes").and_then(Value::as_array) else {
+                    continue;
+                };
+                let mut entries = Vec::new();
+                for kf in keyframes {
+                    if let (Some(ticks), Some(act)) = (
+                        kf.get("ticks").and_then(Value::as_i64),
+                        kf.get("value").and_then(Value::as_str),
+                    ) {
+                        entries.push(ScheduleKeyframe {
+                            ticks,
+                            activity: act.to_owned(),
+                        });
+                    }
+                }
+                entries.sort_by_key(|k| k.ticks);
+                if !entries.is_empty() {
+                    out.insert(track_name.clone(), entries);
+                }
+            }
+        }
+        self.schedules = out;
+    }
+
+    /// Actividad programada de un aldeano según la hora del día (`0..24000`).
+    pub fn activity_at(&self, track: &str, day_time: i64) -> &str {
+        let Some(frames) = self.schedules.get(track) else {
+            return "minecraft:idle";
+        };
+        let tod = day_time.rem_euclid(24_000);
+        let mut current = frames
+            .last()
+            .map(|f| f.activity.as_str())
+            .unwrap_or("minecraft:idle");
+        for f in frames {
+            if f.ticks <= tod {
+                current = f.activity.as_str();
+            } else {
+                break;
+            }
+        }
+        current
+    }
+
     /// Comprueba si `item_id` pertenece a una etiqueta de ítem (`#minecraft:flowers`, `#minecraft:fishes`, etc.).
     pub fn item_matches_tag(&self, item_id: &str, tag: &str) -> bool {
         let tag = tag.strip_prefix('#').unwrap_or(tag);
@@ -881,5 +1033,58 @@ mod tests {
             .resolve_dialogue("dialogue.flirt.success", "flirty", "adult", "David", "Elena", &mut rng)
             .unwrap();
         assert_eq!(line, "¡Eres muy valiente, David!");
+    }
+
+    #[test]
+    fn loads_cultist_adventurer_trades_and_schedules() {
+        let mut cat = McaCatalog::new();
+        cat.load_villager_trades(&[
+            (
+                "mca:cultist/1/sirben_baby_boy".into(),
+                json!({
+                    "wants": {"id": "minecraft:emerald", "count": 5.0},
+                    "gives": {"id": "mca:sirben_baby_boy"},
+                    "max_uses": 1.0,
+                    "xp": 1.0
+                }),
+            ),
+            (
+                "mca:adventurer/1/golden_apple".into(),
+                json!({
+                    "wants": {"id": "minecraft:emerald", "count": 8.0},
+                    "gives": {"id": "minecraft:golden_apple"},
+                    "max_uses": 3.0,
+                    "xp": 10.0
+                }),
+            ),
+        ]);
+        let cult = cat.special_trades_for("mca:cultist");
+        assert_eq!(cult.len(), 1);
+        assert_eq!(cult[0].wants_count, 5);
+        assert_eq!(cult[0].gives_item, "mca:sirben_baby_boy");
+        assert_eq!(cat.special_trades_for("mca:adventurer").len(), 1);
+
+        cat.load_schedules(&[(
+            "mca:villager_schedules".into(),
+            json!({
+                "tracks": {
+                    "mca:gameplay/default_villager_activity": {
+                        "keyframes": [
+                            {"ticks": 10, "value": "minecraft:idle"},
+                            {"ticks": 2000, "value": "minecraft:work"},
+                            {"ticks": 12500, "value": "minecraft:rest"}
+                        ]
+                    }
+                }
+            }),
+        )]);
+        assert_eq!(
+            cat.activity_at("mca:gameplay/default_villager_activity", 3000),
+            "minecraft:work"
+        );
+        assert_eq!(
+            cat.activity_at("mca:gameplay/default_villager_activity", 14000),
+            "minecraft:rest"
+        );
     }
 }

@@ -48,7 +48,7 @@ use crate::core::{
 use crate::server::McaServerState;
 use crate::ui::{
     BookUiState, DestinyUiState, InteractUiState, KeyResult, MOD_SCREEN_ID, PendingClientAction,
-    ScreenPage,
+    ScreenPage, SpecialTradeUiState, TrackerUiState,
 };
 
 #[derive(Default)]
@@ -195,6 +195,9 @@ impl McaStarlingMod {
                         blueprint_tab: 0,
                         destiny: None,
                         book: None,
+                        tracker: None,
+                        special_trade: None,
+                        editor_full: false,
                         last_speech: None,
                         last_delta: None,
                         last_analysis: prev_analysis,
@@ -302,7 +305,7 @@ impl McaStarlingMod {
             ServerToClient::OpenEditor {
                 entity_id,
                 villager,
-                ..
+                mode,
             } => {
                 if let Ok(mut map) = self.synced_villagers.write() {
                     map.insert(entity_id, villager.clone());
@@ -329,6 +332,9 @@ impl McaStarlingMod {
                         blueprint_tab: 0,
                         destiny: None,
                         book: None,
+                        tracker: None,
+                        special_trade: None,
+                        editor_full: mode == "full",
                         last_speech: None,
                         last_delta: None,
                         last_analysis: None,
@@ -370,6 +376,9 @@ impl McaStarlingMod {
                             blueprint_tab: 0,
                             destiny: None,
                             book: None,
+                            tracker: None,
+                            special_trade: None,
+                            editor_full: false,
                             last_speech: notice,
                             last_delta: None,
                             last_analysis: None,
@@ -412,6 +421,9 @@ impl McaStarlingMod {
                             village_name,
                         }),
                         book: None,
+                        tracker: None,
+                        special_trade: None,
+                        editor_full: false,
                         last_speech: None,
                         last_delta: None,
                         last_analysis: None,
@@ -447,6 +459,94 @@ impl McaStarlingMod {
                             data: book,
                             page_index: 0,
                         }),
+                        tracker: None,
+                        special_trade: None,
+                        editor_full: false,
+                        last_speech: None,
+                        last_delta: None,
+                        last_analysis: None,
+                    });
+                }
+                if !host.mod_screen_open(MOD_SCREEN_ID) {
+                    self.queue_action(PendingClientAction::OpenScreen);
+                }
+            }
+            ServerToClient::OpenTracker { mode, entries } => {
+                if let Ok(mut ui_guard) = self.client_ui.write() {
+                    *ui_guard = Some(InteractUiState {
+                        entity_id: 0,
+                        villager: VillagerData::default(),
+                        player_hearts: 0,
+                        relationship: RelationshipState::Single,
+                        spouse_name: None,
+                        father_name: None,
+                        mother_name: None,
+                        can_trade: false,
+                        move_state: MoveState::Move,
+                        chore: Chore::None,
+                        is_guard: false,
+                        held_item: None,
+                        page: ScreenPage::Tracker,
+                        in_gift_mode: false,
+                        dialogue: None,
+                        family_tree: None,
+                        blueprint: None,
+                        blueprint_tab: 0,
+                        destiny: None,
+                        book: None,
+                        tracker: Some(TrackerUiState {
+                            mode,
+                            entries,
+                            page_index: 0,
+                        }),
+                        special_trade: None,
+                        editor_full: false,
+                        last_speech: None,
+                        last_delta: None,
+                        last_analysis: None,
+                    });
+                }
+                if !host.mod_screen_open(MOD_SCREEN_ID) {
+                    self.queue_action(PendingClientAction::OpenScreen);
+                }
+            }
+            ServerToClient::OpenSpecialTrades {
+                entity_id,
+                villager_name,
+                profession_label,
+                offers,
+            } => {
+                if let Ok(mut ui_guard) = self.client_ui.write() {
+                    *ui_guard = Some(InteractUiState {
+                        entity_id,
+                        villager: VillagerData::default(),
+                        player_hearts: 0,
+                        relationship: RelationshipState::Single,
+                        spouse_name: None,
+                        father_name: None,
+                        mother_name: None,
+                        can_trade: false,
+                        move_state: MoveState::Move,
+                        chore: Chore::None,
+                        is_guard: false,
+                        held_item: None,
+                        page: ScreenPage::SpecialTrade,
+                        in_gift_mode: false,
+                        dialogue: None,
+                        family_tree: None,
+                        blueprint: None,
+                        blueprint_tab: 0,
+                        destiny: None,
+                        book: None,
+                        tracker: None,
+                        special_trade: Some(SpecialTradeUiState {
+                            entity_id,
+                            villager_name,
+                            profession_label,
+                            offers,
+                            page_index: 0,
+                        }),
+                        editor_full: false,
                         last_speech: None,
                         last_delta: None,
                         last_analysis: None,

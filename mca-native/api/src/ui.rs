@@ -9,8 +9,9 @@
 //!   - `FamilyTree`: vista clara de Padres → Aldeano + Cónyuge → Hijos y Hermanos.
 
 use horizon_client::mod_api::{Host, HudBatch, NativeScreenView, Text};
-use mca_core::ClientToServer;
+use mca_core::{ClientToServer, TrackedVillagerEntry};
 use mca_core::books::{BookTheme, BookViewData};
+use mca_core::catalog::SpecialTradeOffer;
 use mca_core::chores::Chore;
 use mca_core::family::{FamilyTreeSummary, MoveState};
 use mca_core::interaction::{Analysis, DialoguePromptData};
@@ -41,12 +42,32 @@ pub enum ScreenPage {
     Blueprint,
     Destiny,
     Book,
+    Tracker,
+    SpecialTrade,
 }
 
 /// Estado para `ExtendedBookScreen` (`OpenBook`).
 #[derive(Clone, Debug)]
 pub struct BookUiState {
     pub data: BookViewData,
+    pub page_index: usize,
+}
+
+/// Estado para `VillagerTracker` (`mode = "tracker"`) y `WhistleScreen` (`mode = "whistle"`).
+#[derive(Clone, Debug)]
+pub struct TrackerUiState {
+    pub mode: String,
+    pub entries: Vec<TrackedVillagerEntry>,
+    pub page_index: usize,
+}
+
+/// Estado para la tienda oficial de Cultistas y Aventureros (`OpenSpecialTrades`).
+#[derive(Clone, Debug)]
+pub struct SpecialTradeUiState {
+    pub entity_id: u32,
+    pub villager_name: String,
+    pub profession_label: String,
+    pub offers: Vec<SpecialTradeOffer>,
     pub page_index: usize,
 }
 
@@ -81,6 +102,9 @@ pub struct InteractUiState {
     pub blueprint_tab: u8,
     pub destiny: Option<DestinyUiState>,
     pub book: Option<BookUiState>,
+    pub tracker: Option<TrackerUiState>,
+    pub special_trade: Option<SpecialTradeUiState>,
+    pub editor_full: bool,
     pub last_speech: Option<String>,
     pub last_delta: Option<(i32, bool)>,
     pub last_analysis: Option<Analysis>,
@@ -306,13 +330,13 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                 rect: [right_x - 23.0, top_y, 20.0, 20.0],
                 active: true,
             });
-            let edit_btns = [
+            let basic_btns: &[(&str, &str)] = &[
                 ("edit.hair_next", "Cambiar pelo"),
                 ("edit.hair_color", "Tinte de pelo"),
                 ("edit.clothing_next", "Cambiar ropa"),
                 ("edit.eye_next", "Estilo de ojos"),
             ];
-            for (idx, &(id, label)) in edit_btns.iter().enumerate() {
+            for (idx, &(id, label)) in basic_btns.iter().enumerate() {
                 out.push(McaButtonRect {
                     id,
                     label,
@@ -320,10 +344,34 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                     active: true,
                 });
             }
+            if state.editor_full {
+                let left_col_x = right_x - bw - 6.0;
+                let extra_btns: &[(&str, &str)] = &[
+                    ("edit.gender", "Cambiar genero"),
+                    ("edit.personality", "Personalidad"),
+                    ("edit.age", "Cambiar edad"),
+                    ("edit.profession", "Profesion"),
+                    ("edit.randomize", "Aleatorizar"),
+                    ("inventory", "Inventario"),
+                ];
+                for (idx, &(id, label)) in extra_btns.iter().enumerate() {
+                    out.push(McaButtonRect {
+                        id,
+                        label,
+                        rect: [left_col_x, top_y + 24.0 + (idx as f32) * 22.0, bw, 20.0],
+                        active: true,
+                    });
+                }
+            }
             out.push(McaButtonRect {
                 id: "close",
                 label: "Cerrar",
-                rect: [right_x, top_y + (edit_btns.len() as f32) * 22.0 + 6.0, bw, 20.0],
+                rect: [
+                    right_x,
+                    top_y + (basic_btns.len() as f32) * 22.0 + 6.0,
+                    bw,
+                    20.0,
+                ],
                 active: true,
             });
         }
@@ -445,6 +493,70 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                 label: "Siguiente >",
                 rect: [bx + panel_w - 74.0, btn_y, 74.0, 20.0],
                 active: cur + 1 < total,
+            });
+        }
+        ScreenPage::Tracker => {
+            let cx = rx + rw * 0.5;
+            let cy = ry + rh * 0.5;
+            let panel_w = 276.0;
+            let panel_h = 186.0;
+            let bx = (cx - panel_w * 0.5).floor();
+            let by = (cy - panel_h * 0.5).floor();
+            let btn_y = by + panel_h + 6.0;
+            let (cur, total_pages) = state
+                .tracker
+                .as_ref()
+                .map(|t| (t.page_index, t.entries.len().div_ceil(6).max(1)))
+                .unwrap_or((0, 1));
+            out.push(McaButtonRect {
+                id: "tracker.prev",
+                label: "< Ant",
+                rect: [bx, btn_y, 68.0, 20.0],
+                active: cur > 0,
+            });
+            out.push(McaButtonRect {
+                id: "close",
+                label: "Cerrar",
+                rect: [cx - 38.0, btn_y, 76.0, 20.0],
+                active: true,
+            });
+            out.push(McaButtonRect {
+                id: "tracker.next",
+                label: "Sig >",
+                rect: [bx + panel_w - 68.0, btn_y, 68.0, 20.0],
+                active: cur + 1 < total_pages,
+            });
+        }
+        ScreenPage::SpecialTrade => {
+            let cx = rx + rw * 0.5;
+            let cy = ry + rh * 0.5;
+            let panel_w = 276.0;
+            let panel_h = 186.0;
+            let bx = (cx - panel_w * 0.5).floor();
+            let by = (cy - panel_h * 0.5).floor();
+            let btn_y = by + panel_h + 6.0;
+            let (cur, total_pages) = state
+                .special_trade
+                .as_ref()
+                .map(|t| (t.page_index, t.offers.len().div_ceil(6).max(1)))
+                .unwrap_or((0, 1));
+            out.push(McaButtonRect {
+                id: "trade.prev",
+                label: "< Ant",
+                rect: [bx, btn_y, 68.0, 20.0],
+                active: cur > 0,
+            });
+            out.push(McaButtonRect {
+                id: "close",
+                label: "Cerrar",
+                rect: [cx - 38.0, btn_y, 76.0, 20.0],
+                active: true,
+            });
+            out.push(McaButtonRect {
+                id: "trade.next",
+                label: "Sig >",
+                rect: [bx + panel_w - 68.0, btn_y, 68.0, 20.0],
+                active: cur + 1 < total_pages,
             });
         }
     }
@@ -696,6 +808,147 @@ pub fn render_interact_screen(
                     }
                     ly += 10.5;
                 }
+            }
+        }
+
+        let buttons = build_buttons(screen.rect, state);
+        for btn in &buttons {
+            draw_vanilla_button(host, batch, btn, mouse);
+        }
+        return;
+    }
+
+    // Modo independiente `VillagerTracker` / `WhistleScreen`
+    if state.page == ScreenPage::Tracker {
+        let cx = rx + rw * 0.5;
+        let cy = ry + rh * 0.5;
+        let panel_w = 276.0;
+        let panel_h = 186.0;
+        let bx = (cx - panel_w * 0.5).floor();
+        let by = (cy - panel_h * 0.5).floor();
+
+        host.fill(batch, [bx, by, panel_w, panel_h], 0xE60E_131C);
+        host.fill(batch, [bx, by, panel_w, 1.0], 0xCC78_A8D8);
+        host.fill(batch, [bx, by + panel_h - 1.0, panel_w, 1.0], 0xCC78_A8D8);
+        host.fill(batch, [bx, by, 1.0, panel_h], 0xCC78_A8D8);
+        host.fill(batch, [bx + panel_w - 1.0, by, 1.0, panel_h], 0xCC78_A8D8);
+
+        if let Some(ref tr) = state.tracker {
+            let is_whistle = tr.mode == "whistle";
+            let title = if is_whistle {
+                "Silbato Familiar — Toca para llamar"
+            } else {
+                "Rastreador de Aldeanos — Toca para localizar"
+            };
+            let tw = host.text_width(title);
+            host.text(batch, title, [cx - tw * 0.5, by + 8.0], 0xFFD966, true);
+
+            if tr.entries.is_empty() {
+                let empty = if is_whistle {
+                    "No hay familiares o seguidores cargados cerca."
+                } else {
+                    "No hay aldeanos cargados en el area."
+                };
+                let ew = host.text_width(empty);
+                host.text(batch, empty, [cx - ew * 0.5, cy - 4.0], 0xB8C2D8, true);
+            } else {
+                let start = tr.page_index * 6;
+                for (i, entry) in tr.entries.iter().skip(start).take(6).enumerate() {
+                    let row_rect = [bx + 8.0, by + 26.0 + (i as f32) * 24.0, panel_w - 16.0, 21.0];
+                    let hover = point_in_rect(mouse, row_rect);
+                    host.fill(
+                        batch,
+                        row_rect,
+                        if hover { 0xCC2A_3C58 } else { 0xAA17_1E2B },
+                    );
+                    let left = format!("{} ({})", entry.name, entry.relation_es);
+                    let right = format!("{}m {}", entry.distance, entry.direction_es);
+                    host.text(
+                        batch,
+                        &left,
+                        [row_rect[0] + 5.0, row_rect[1] + 3.0],
+                        if hover { 0xFFFFA0 } else { 0xFFFFFF },
+                        true,
+                    );
+                    let rw_txt = host.text_width(&right);
+                    host.text(
+                        batch,
+                        &right,
+                        [row_rect[0] + row_rect[2] - rw_txt - 5.0, row_rect[1] + 3.0],
+                        0x9EE8A8,
+                        true,
+                    );
+                    let sub = format!(
+                        "{} | ({}, {}, {})",
+                        entry.profession, entry.pos[0], entry.pos[1], entry.pos[2]
+                    );
+                    host.text(
+                        batch,
+                        &sub,
+                        [row_rect[0] + 5.0, row_rect[1] + 12.0],
+                        0x9AA6BE,
+                        false,
+                    );
+                }
+            }
+        }
+
+        let buttons = build_buttons(screen.rect, state);
+        for btn in &buttons {
+            draw_vanilla_button(host, batch, btn, mouse);
+        }
+        return;
+    }
+
+    // Modo independiente `SpecialTrade` (Cultistas y Aventureros)
+    if state.page == ScreenPage::SpecialTrade {
+        let cx = rx + rw * 0.5;
+        let cy = ry + rh * 0.5;
+        let panel_w = 276.0;
+        let panel_h = 186.0;
+        let bx = (cx - panel_w * 0.5).floor();
+        let by = (cy - panel_h * 0.5).floor();
+
+        host.fill(batch, [bx, by, panel_w, panel_h], 0xE614_0F18);
+        host.fill(batch, [bx, by, panel_w, 1.0], 0xCCB6_78D8);
+        host.fill(batch, [bx, by + panel_h - 1.0, panel_w, 1.0], 0xCCB6_78D8);
+        host.fill(batch, [bx, by, 1.0, panel_h], 0xCCB6_78D8);
+        host.fill(batch, [bx + panel_w - 1.0, by, 1.0, panel_h], 0xCCB6_78D8);
+
+        if let Some(ref st) = state.special_trade {
+            let title = format!("Comercio: {} ({})", st.villager_name, st.profession_label);
+            let tw = host.text_width(&title);
+            host.text(batch, &title, [cx - tw * 0.5, by + 8.0], 0xFFD966, true);
+
+            let start = st.page_index * 6;
+            for (i, offer) in st.offers.iter().skip(start).take(6).enumerate() {
+                let row_rect = [bx + 8.0, by + 26.0 + (i as f32) * 23.0, panel_w - 16.0, 20.0];
+                let hover = point_in_rect(mouse, row_rect);
+                host.fill(
+                    batch,
+                    row_rect,
+                    if hover { 0xCC3B_244E } else { 0xAA1F_1628 },
+                );
+                let wants_lbl = format!("{}x {}", offer.wants_count, short_item_name(&offer.wants_item));
+                let gives_lbl = format!("{}x {}", offer.gives_count, short_item_name(&offer.gives_item));
+                let line = format!("{wants_lbl}  ->  {gives_lbl}");
+                host.text(
+                    batch,
+                    &line,
+                    [row_rect[0] + 6.0, row_rect[1] + 6.0],
+                    if hover { 0xFFFFA0 } else { 0xF0E8FF },
+                    true,
+                );
+            }
+            if let Some(ref notice) = state.last_speech {
+                let nw = host.text_width(notice);
+                host.text(
+                    batch,
+                    notice,
+                    [cx - nw * 0.5, by + panel_h - 14.0],
+                    0x9EE8A8,
+                    true,
+                );
             }
         }
 
@@ -1289,7 +1542,12 @@ pub fn handle_click(
                 | "edit.hair_next"
                 | "edit.hair_color"
                 | "edit.clothing_next"
-                | "edit.eye_next" => {
+                | "edit.eye_next"
+                | "edit.gender"
+                | "edit.personality"
+                | "edit.age"
+                | "edit.profession"
+                | "edit.randomize" => {
                     return Some(PendingClientAction::Send(ClientToServer::VillagerCommand {
                         entity_id: state.entity_id,
                         command: btn.id.to_owned(),
@@ -1348,10 +1606,86 @@ pub fn handle_click(
                     }
                     return None;
                 }
+                "tracker.prev" => {
+                    if let Some(ref mut t) = state.tracker {
+                        t.page_index = t.page_index.saturating_sub(1);
+                    }
+                    return None;
+                }
+                "tracker.next" => {
+                    if let Some(ref mut t) = state.tracker {
+                        let pages = t.entries.len().div_ceil(6).max(1);
+                        if t.page_index + 1 < pages {
+                            t.page_index += 1;
+                        }
+                    }
+                    return None;
+                }
+                "trade.prev" => {
+                    if let Some(ref mut st) = state.special_trade {
+                        st.page_index = st.page_index.saturating_sub(1);
+                    }
+                    return None;
+                }
+                "trade.next" => {
+                    if let Some(ref mut st) = state.special_trade {
+                        let pages = st.offers.len().div_ceil(6).max(1);
+                        if st.page_index + 1 < pages {
+                            st.page_index += 1;
+                        }
+                    }
+                    return None;
+                }
                 "close" => {
                     return Some(PendingClientAction::CloseScreen);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    if state.page == ScreenPage::Tracker
+        && let Some(ref tr) = state.tracker
+    {
+        let [rx, ry, rw, rh] = screen.rect;
+        let cx = rx + rw * 0.5;
+        let cy = ry + rh * 0.5;
+        let panel_w = 276.0;
+        let panel_h = 186.0;
+        let bx = (cx - panel_w * 0.5).floor();
+        let by = (cy - panel_h * 0.5).floor();
+        let start = tr.page_index * 6;
+        for (i, entry) in tr.entries.iter().skip(start).take(6).enumerate() {
+            let row_rect = [bx + 8.0, by + 26.0 + (i as f32) * 24.0, panel_w - 16.0, 21.0];
+            if point_in_rect(mouse, row_rect) {
+                return Some(PendingClientAction::Send(ClientToServer::TrackerSelect {
+                    entity_id: entry.entity_id,
+                    mode: tr.mode.clone(),
+                }));
+            }
+        }
+    }
+
+    if state.page == ScreenPage::SpecialTrade
+        && let Some(ref st) = state.special_trade
+    {
+        let [rx, ry, rw, rh] = screen.rect;
+        let cx = rx + rw * 0.5;
+        let cy = ry + rh * 0.5;
+        let panel_w = 276.0;
+        let panel_h = 186.0;
+        let bx = (cx - panel_w * 0.5).floor();
+        let by = (cy - panel_h * 0.5).floor();
+        let start = st.page_index * 6;
+        for (i, offer) in st.offers.iter().skip(start).take(6).enumerate() {
+            let row_rect = [bx + 8.0, by + 26.0 + (i as f32) * 23.0, panel_w - 16.0, 20.0];
+            if point_in_rect(mouse, row_rect) {
+                return Some(PendingClientAction::Send(
+                    ClientToServer::ExecuteSpecialTrade {
+                        entity_id: st.entity_id,
+                        offer_id: offer.id.clone(),
+                    },
+                ));
             }
         }
     }

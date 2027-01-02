@@ -43,9 +43,13 @@ use crate::core::village::{
     VillageResident, build_blueprint_summary, building_label_es, classify_building_filtered,
 };
 use crate::core::villager::{
-    AgeStage, Gender, RelationshipState, Trait, VillagerData, normalize_profession,
+    AgeStage, Gender, Personality, RelationshipState, Trait, VillagerData, next_editor_profession,
+    normalize_profession,
 };
-use crate::core::{ClientToServer, MOD_VERSION, PROTOCOL_VERSION, ServerToClient, uuid_hex};
+use crate::core::{
+    ClientToServer, MOD_VERSION, PROTOCOL_VERSION, ServerToClient, TrackedVillagerEntry,
+    cardinal_direction_es, uuid_hex,
+};
 
 const OVERWORLD: &str = "minecraft:overworld";
 const REAPER_BAR_ID: &str = "mca:grim_reaper";
@@ -131,6 +135,8 @@ enum CatalogSection {
     Lang,
     BuildingTypes,
     Tasks,
+    VillagerTrades,
+    Timeline,
 }
 
 struct CatalogReloadListener {
@@ -164,6 +170,8 @@ impl ServerReloadListener for CatalogReloadListener {
                     CatalogSection::Lang => cat.load_lang(&parsed),
                     CatalogSection::BuildingTypes => cat.load_building_types(&parsed),
                     CatalogSection::Tasks => cat.load_tasks(&parsed),
+                    CatalogSection::VillagerTrades => cat.load_villager_trades(&parsed),
+                    CatalogSection::Timeline => cat.load_schedules(&parsed),
                 }
             }
         }))
@@ -769,7 +777,7 @@ impl McaServerState {
     }
 
     pub fn add_server_reload_listeners(&self, listeners: &mut dyn ServerReloadListeners) {
-        let specs: [(&str, &str, CatalogSection); 8] = [
+        let specs: [(&str, &str, CatalogSection); 10] = [
             ("mca:names", "mca_names", CatalogSection::Names),
             ("mca:clothing", "skins/clothing", CatalogSection::Clothing),
             ("mca:hair_layers", "hair_layers", CatalogSection::HairLayers),
@@ -778,6 +786,8 @@ impl McaServerState {
             ("mca:lang", "mca_lang", CatalogSection::Lang),
             ("mca:building_types", "building_types", CatalogSection::BuildingTypes),
             ("mca:tasks", "tasks", CatalogSection::Tasks),
+            ("mca:villager_trades", "villager_trade", CatalogSection::VillagerTrades),
+            ("mca:timeline", "timeline", CatalogSection::Timeline),
         ];
         for (id_str, dir, section) in specs {
             if let Ok(id) = Identifier::parse(id_str)
@@ -1752,6 +1762,10 @@ impl McaServerState {
         let holding_emerald = held_id.as_deref() == Some("minecraft:emerald");
 
         if (trade_armed_hit || holding_emerald) && kind == "minecraft:villager" {
+            if data.is_special_trader() {
+                self.open_special_trades(host, player_uuid, entity_id, &data);
+                return Some(InteractionResult::Consume);
+            }
             if data.can_trade() {
                 return None;
             }
@@ -1764,6 +1778,26 @@ impl McaServerState {
                         data.name
                     ),
                 );
+                return Some(InteractionResult::Consume);
+            }
+        }
+
+        // Ítems especiales directos sobre aldeanos: Matchmaker's Ring, Pociones de Metamorfosis, Editor completo
+        if let Some(ref item_id) = held_id {
+            if item_id == "mca:matchmakers_ring" {
+                self.handle_matchmakers_ring(host, player, entity_id, is_creative);
+                return Some(InteractionResult::Consume);
+            }
+            if matches!(
+                item_id.as_str(),
+                "mca:potion_of_femininity" | "mca:potion_of_masculinity"
+            ) {
+                let target_gender = if item_id == "mca:potion_of_femininity" {
+                    Gender::Female
+                } else {
+                    Gender::Male
+                };
+                self.apply_metamorphosis_villager(host, player, entity_id, target_gender, item_id, is_creative);
                 return Some(InteractionResult::Consume);
             }
         }
@@ -1793,15 +1827,18 @@ impl McaServerState {
         }
 
         if let Some(ref item_id) = held_id
-            && matches!(item_id.as_str(), "mca:comb" | "mca:needle_and_thread")
+            && matches!(
+                item_id.as_str(),
+                "mca:comb" | "mca:needle_and_thread" | "mca:villager_editor"
+            )
         {
             self.push_s2c(ServerToClient::OpenEditor {
                 entity_id,
                 villager: data,
-                mode: if item_id == "mca:comb" {
-                    "comb".to_owned()
-                } else {
-                    "needle".to_owned()
+                mode: match item_id.as_str() {
+                    "mca:comb" => "comb".to_owned(),
+                    "mca:needle_and_thread" => "needle".to_owned(),
+                    _ => "full".to_owned(),
                 },
             });
             return Some(InteractionResult::Consume);
@@ -1859,6 +1896,14 @@ impl McaServerState {
             {
                 self.push_s2c(ServerToClient::OpenBook { book });
             }
+            return true;
+        }
+        if held == "mca:villager_tracker" {
+            self.open_tracker_screen(host, player_uuid, "tracker");
+            return true;
+        }
+        if held == "mca:whistle" {
+            self.open_tracker_screen(host, player_uuid, "whistle");
             return true;
         }
 
@@ -1983,8 +2028,13 @@ impl McaServerState {
             item_id.as_str(),
             "mca:baby_boy"
                 | "mca:baby_girl"
+                | "mca:sirben_baby_boy"
+                | "mca:sirben_baby_girl"
                 | "mca:family_tree"
                 | "mca:whistle"
+                | "mca:villager_tracker"
+                | "mca:potion_of_femininity"
+                | "mca:potion_of_masculinity"
                 | "mca:blueprint"
                 | "mca:civil_registry"
         ) {
@@ -2020,54 +2070,64 @@ impl McaServerState {
                 self.tell_family_summary(host, player_uuid, &p_node, &player_name);
                 true
             }
+            "mca:villager_tracker" => {
+                self.open_tracker_screen(host, player_uuid, "tracker");
+                true
+            }
             "mca:whistle" => {
-                let ids: Vec<u32> = self
-                    .following_villagers
-                    .read()
-                    .ok()
-                    .map(|m| {
-                        m.iter()
-                            .filter(|(_, p)| p.as_str() == viewer.as_str())
-                            .map(|(&eid, _)| eid)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut called = 0u32;
-                for eid in ids {
-                    if let Some(ent) = host.entity(eid) {
-                        let offset = [player_pos[0] + 1.5, player_pos[1], player_pos[2] + 1.5];
-                        if ent.teleport_to(host, offset, None) {
-                            called += 1;
-                        }
-                    }
+                self.open_tracker_screen(host, player_uuid, "whistle");
+                true
+            }
+            "mca:potion_of_femininity" | "mca:potion_of_masculinity" => {
+                let target_gender = if item_id == "mca:potion_of_femininity" {
+                    Gender::Female
+                } else {
+                    Gender::Male
+                };
+                let mut pf = self.load_player_family(host, player_uuid);
+                pf.destiny_gender = target_gender;
+                self.save_player_family(host, player_uuid, pf);
+                let mut tree = self.load_family_tree(host);
+                let node = tree.get_or_create_player(&viewer, &player_name);
+                node.gender = target_gender;
+                self.save_family_tree(host, tree);
+                if !is_creative {
+                    let _ = take_player_item(host, player, &item_id, 1);
                 }
                 let _ = player.play_sound(
                     host,
-                    "minecraft:entity.experience_orb.pickup",
-                    SoundSource::Neutral,
+                    "minecraft:entity.zombie_villager.converted",
+                    SoundSource::Players,
                     1.0,
-                    1.6,
+                    1.0,
                 );
                 tell_player(
                     host,
                     player_uuid,
-                    if called > 0 {
-                        format!("[MCA] Silbato: {called} aldeano(s) que te siguen acudieron a tu lado.")
-                    } else {
-                        "[MCA] Silbato: no tienes aldeanos en modo Seguir cargados cerca.".to_owned()
-                    },
+                    format!(
+                        "[MCA] ✨ Poción de metamorfosis aplicada: tu género ahora es {}.",
+                        target_gender.label_es()
+                    ),
                 );
                 true
             }
-            "mca:baby_boy" | "mca:baby_girl" => {
+            "mca:baby_boy"
+            | "mca:baby_girl"
+            | "mca:sirben_baby_boy"
+            | "mca:sirben_baby_girl" => {
                 let now = self.server_ticks.load(Ordering::Relaxed);
-                let gender = if item_id == "mca:baby_boy" {
+                let is_sirben = item_id.starts_with("mca:sirben_");
+                let gender = if item_id.ends_with("_boy") {
                     Gender::Male
                 } else {
                     Gender::Female
                 };
                 let mut pf = self.load_player_family(host, player_uuid);
-                let idx = pf.babies.iter().position(|b| b.gender == gender);
+                let idx = if is_sirben {
+                    None
+                } else {
+                    pf.babies.iter().position(|b| b.gender == gender)
+                };
                 let baby = if let Some(i) = idx {
                     if !pf.babies[i].is_ready(now) {
                         let pct = pf.babies[i].progress_percent(now);
@@ -2105,12 +2165,15 @@ impl McaServerState {
 
                 self.save_player_family(host, player_uuid, pf);
                 let seed = self.next_seed(baby.id ^ (player_uuid as u64));
-                let child_data = {
+                let mut child_data = {
                     let Ok(cat) = self.catalog.read() else {
                         return true;
                     };
                     baby.into_child_villager(&viewer, &cat, seed)
                 };
+                if is_sirben && !child_data.traits.contains(&Trait::Sirben) {
+                    child_data.traits.push(Trait::Sirben);
+                }
 
                 let spawn_pos = [player_pos[0] + 1.2, player_pos[1], player_pos[2] + 1.2];
                 if let Some(level) = player.entity().level(host).or_else(|| host.level(OVERWORLD))
@@ -2864,6 +2927,10 @@ impl McaServerState {
                 );
             }
             "trade" => {
+                if data.is_special_trader() {
+                    self.open_special_trades(host, player_uuid, entity_id, &data);
+                    return;
+                }
                 if !data.can_trade() {
                     tell_player(
                         host,
@@ -3108,10 +3175,18 @@ impl McaServerState {
                     false,
                 );
             }
-            "edit.hair_next" | "edit.hair_color" | "edit.clothing_next" | "edit.eye_next" => {
+            "edit.hair_next"
+            | "edit.hair_color"
+            | "edit.clothing_next"
+            | "edit.eye_next"
+            | "edit.gender"
+            | "edit.personality"
+            | "edit.age"
+            | "edit.profession"
+            | "edit.randomize" => {
                 let seed = self.next_seed(player_uuid as u64 ^ (entity_id as u64));
                 let mut rng = Rng64::new(seed);
-                let speech = match command {
+                let speech: String = match command {
                     "edit.hair_next" => {
                         if let Ok(cat) = self.catalog.read() {
                             let pick_opt = |pool: &[String], prob: f32, r: &mut Rng64| {
@@ -3127,33 +3202,85 @@ impl McaServerState {
                             data.appearance.hair_bangs = pick_opt(&cat.hair_layers.bangs, 0.80, &mut rng);
                             data.appearance.hair_extra = pick_opt(&cat.hair_layers.extra, 0.25, &mut rng);
                         }
-                        "¡Nuevo peinado aplicado!"
+                        "¡Nuevo peinado aplicado!".to_owned()
                     }
                     "edit.hair_color" => {
                         data.genetics.eumelanin = rng.next_f32();
                         data.genetics.pheomelanin = rng.next_f32();
-                        "¡Nuevo color de pelo aplicado!"
+                        "¡Nuevo color de pelo aplicado!".to_owned()
                     }
                     "edit.clothing_next" => {
                         if let Ok(cat) = self.catalog.read() {
                             data.appearance.clothing =
                                 cat.pick_clothing(data.gender, &data.profession, &mut rng);
                         }
-                        "¡Nueva ropa aplicada!"
+                        "¡Nueva ropa aplicada!".to_owned()
+                    }
+                    "edit.eye_next" => {
+                        data.appearance.eye_style = (data.appearance.eye_style + 1) % 11;
+                        "¡Nuevo estilo de ojos aplicado!".to_owned()
+                    }
+                    "edit.gender" => {
+                        data.gender = match data.gender {
+                            Gender::Male => Gender::Female,
+                            Gender::Female => Gender::Male,
+                        };
+                        if let Ok(cat) = self.catalog.read() {
+                            data.appearance.clothing =
+                                cat.pick_clothing(data.gender, &data.profession, &mut rng);
+                        }
+                        format!("Género cambiado a {}.", data.gender.label_es())
+                    }
+                    "edit.personality" => {
+                        let idx = Personality::ALL
+                            .iter()
+                            .position(|&p| p == data.personality)
+                            .unwrap_or(0);
+                        data.personality = Personality::ALL[(idx + 1) % Personality::ALL.len()];
+                        format!("Personalidad cambiada a {}.", data.personality.label_es())
+                    }
+                    "edit.age" => {
+                        data.age_stage = data.age_stage.next();
+                        format!("Etapa de edad: {}.", data.age_stage.label_es())
+                    }
+                    "edit.profession" => {
+                        let next_p = next_editor_profession(&data.profession);
+                        data.profession = next_p.to_owned();
+                        if let Ok(cat) = self.catalog.read() {
+                            data.appearance.clothing =
+                                cat.pick_clothing(data.gender, &data.profession, &mut rng);
+                        }
+                        format!("Profesión: {}.", data.profession_label_es())
                     }
                     _ => {
-                        data.appearance.eye_style = (data.appearance.eye_style + 1) % 11;
-                        "¡Nuevo estilo de ojos aplicado!"
+                        if let Ok(cat) = self.catalog.read() {
+                            let fresh = VillagerData::generate_in_world(
+                                seed,
+                                data.gender,
+                                &data.profession,
+                                &cat,
+                                None,
+                                villager_pos[1],
+                            );
+                            data.name = fresh.name;
+                            data.genetics = fresh.genetics;
+                            data.appearance = fresh.appearance;
+                            data.personality = fresh.personality;
+                            data.traits = fresh.traits;
+                            apply_visible_name(host, entity_id, &data.name);
+                        }
+                        format!("Aldeano aleatorizado: {}.", data.name)
                     }
                 };
                 self.set_villager(host, entity_id, data.clone());
+                self.sync_tracking_sets(entity_id, &data);
                 self.broadcast_villager_snapshot(host, entity_id, &data);
                 self.send_feedback(
                     entity_id,
                     &data,
                     &viewer,
                     held_item_id,
-                    Some(speech.to_owned()),
+                    Some(speech),
                     0,
                     true,
                     None,
@@ -3531,7 +3658,387 @@ impl McaServerState {
             ClientToServer::SelectDestiny { gender, destination } => {
                 self.apply_destiny_choice(host, player_uuid, gender, &destination);
             }
+            ClientToServer::ExecuteSpecialTrade { entity_id, offer_id } => {
+                self.execute_special_trade(host, player_uuid, entity_id, &offer_id);
+            }
+            ClientToServer::TrackerSelect { entity_id, mode } => {
+                self.handle_tracker_select(host, player_uuid, entity_id, &mode);
+            }
         }
+    }
+
+    // ---- Bloque P1: Matchmaker's Ring, Metamorphosis, Tracker/Whistle & Special Trades ----
+
+    fn handle_matchmakers_ring(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        entity_id: u32,
+        is_creative: bool,
+    ) {
+        let player_uuid = player.uuid();
+        if !is_creative && count_player_item(host, player, "mca:matchmakers_ring") < 2 {
+            tell_player(
+                host,
+                player_uuid,
+                "[MCA] Necesitas al menos 2 Anillos de Casamentero para casar a dos aldeanos.",
+            );
+            return;
+        }
+        let Some(mut v1) = self.get_villager(host, entity_id) else {
+            return;
+        };
+        if v1.spouse_uuid.is_some() || v1.age_stage != AgeStage::Adult {
+            tell_player(
+                host,
+                player_uuid,
+                format!("[MCA] {} ya está casado/a o aún no es adulto.", v1.name),
+            );
+            return;
+        }
+        let Some(pos1) = host.entity(entity_id).and_then(|e| e.position(host)) else {
+            return;
+        };
+        let v1_uuid = villager_uuid_hex(host, entity_id);
+        let v1_node = FamilyTree::villager_node_id(&v1_uuid);
+        let tree_ro = self.load_family_tree(host);
+
+        let loaded: Vec<u32> = self
+            .loaded_villagers
+            .read()
+            .ok()
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        let mut best: Option<(u32, VillagerData, f64)> = None;
+        for cand_id in loaded {
+            if cand_id == entity_id {
+                continue;
+            }
+            let Some(pos2) = host.entity(cand_id).and_then(|e| e.position(host)) else {
+                continue;
+            };
+            let d2 = dist_sq(pos1, pos2);
+            if d2 > 25.0 {
+                continue;
+            }
+            let Some(v2) = self.get_villager(host, cand_id) else {
+                continue;
+            };
+            if v2.spouse_uuid.is_some() || v2.age_stage != AgeStage::Adult {
+                continue;
+            }
+            let v2_uuid = villager_uuid_hex(host, cand_id);
+            let v2_node = FamilyTree::villager_node_id(&v2_uuid);
+            let is_relative = tree_ro.nodes.get(&v1_node).is_some_and(|n| {
+                n.father.as_deref() == Some(v2_node.as_str())
+                    || n.mother.as_deref() == Some(v2_node.as_str())
+                    || n.children.iter().any(|c| c == &v2_node)
+            });
+            if is_relative {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(_, _, bd)| d2 < *bd) {
+                best = Some((cand_id, v2, d2));
+            }
+        }
+
+        let Some((partner_id, mut v2, _)) = best else {
+            tell_player(
+                host,
+                player_uuid,
+                "[MCA] No hay ningún otro aldeano adulto y soltero a menos de 5 bloques.",
+            );
+            return;
+        };
+
+        let v2_uuid = villager_uuid_hex(host, partner_id);
+        let v2_node = FamilyTree::villager_node_id(&v2_uuid);
+        v1.spouse_uuid = Some(v2_uuid.clone());
+        v1.spouse_name = Some(v2.name.clone());
+        v2.spouse_uuid = Some(v1_uuid.clone());
+        v2.spouse_name = Some(v1.name.clone());
+
+        self.set_villager(host, entity_id, v1.clone());
+        self.set_villager(host, partner_id, v2.clone());
+        self.broadcast_villager_snapshot(host, entity_id, &v1);
+        self.broadcast_villager_snapshot(host, partner_id, &v2);
+
+        let mut tree = self.load_family_tree(host);
+        tree.get_or_create_villager(&v1_uuid, &v1);
+        tree.get_or_create_villager(&v2_uuid, &v2);
+        tree.record_marriage(
+            &v1_node,
+            &v2_node,
+            RelationshipState::MarriedToVillager,
+            RelationshipState::MarriedToVillager,
+        );
+        self.save_family_tree(host, tree);
+
+        if !is_creative {
+            let _ = take_player_item(host, player, "mca:matchmakers_ring", 2);
+        }
+        self.emit_reaction_fx(host, player_uuid, pos1, true, false, 15, true, false);
+        broadcast_text(
+            host,
+            format!("[MCA] 💍 ¡{} y {} se han casado gracias al Anillo de Casamentero!", v1.name, v2.name),
+        );
+    }
+
+    fn apply_metamorphosis_villager(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        entity_id: u32,
+        target_gender: Gender,
+        item_id: &str,
+        is_creative: bool,
+    ) {
+        let Some(mut data) = self.get_villager(host, entity_id) else {
+            return;
+        };
+        let seed = self.next_seed(player.uuid() as u64 ^ entity_id as u64);
+        let mut rng = Rng64::new(seed);
+        data.gender = target_gender;
+        if let Ok(cat) = self.catalog.read() {
+            data.appearance.clothing = cat.pick_clothing(data.gender, &data.profession, &mut rng);
+        }
+        self.set_villager(host, entity_id, data.clone());
+        self.broadcast_villager_snapshot(host, entity_id, &data);
+
+        let v_uuid = villager_uuid_hex(host, entity_id);
+        let mut tree = self.load_family_tree(host);
+        let node = tree.get_or_create_villager(&v_uuid, &data);
+        node.gender = target_gender;
+        self.save_family_tree(host, tree);
+
+        if !is_creative {
+            let _ = take_player_item(host, player, item_id, 1);
+        }
+        let _ = player.play_sound(
+            host,
+            "minecraft:entity.zombie_villager.converted",
+            SoundSource::Neutral,
+            1.0,
+            1.0,
+        );
+        tell_player(
+            host,
+            player.uuid(),
+            format!(
+                "[MCA] ✨ Poción de metamorfosis: {} ahora es {}.",
+                data.name,
+                target_gender.label_es()
+            ),
+        );
+    }
+
+    fn open_tracker_screen(&self, host: &mut dyn ServerHost, player_uuid: u128, mode: &str) {
+        let ppos = host
+            .player(player_uuid)
+            .and_then(|p| p.entity().position(host))
+            .unwrap_or([0.0, 64.0, 0.0]);
+        let viewer = uuid_hex(player_uuid);
+        let pnode = FamilyTree::player_node_id(&viewer);
+        let loaded: Vec<u32> = self
+            .loaded_villagers
+            .read()
+            .ok()
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        for eid in loaded {
+            let Some(vpos) = host.entity(eid).and_then(|e| e.position(host)) else {
+                continue;
+            };
+            let Some(data) = self.get_villager(host, eid) else {
+                continue;
+            };
+            let rel = data.relationship_for(&viewer);
+            let is_child = data.father_id.as_deref() == Some(pnode.as_str())
+                || data.mother_id.as_deref() == Some(pnode.as_str());
+            let is_following = data.move_state == MoveState::Follow
+                && data.follow_player.as_deref() == Some(viewer.as_str());
+            if mode == "whistle"
+                && rel != RelationshipState::MarriedToPlayer
+                && !is_child
+                && !is_following
+            {
+                continue;
+            }
+            let relation_es = if rel == RelationshipState::MarriedToPlayer {
+                "Cónyuge"
+            } else if is_child {
+                "Hijo/a"
+            } else if is_following {
+                "Siguiendo"
+            } else {
+                "Aldeano"
+            };
+            let distance = dist_sq(ppos, vpos).sqrt().round() as u32;
+            entries.push(TrackedVillagerEntry {
+                entity_id: eid,
+                name: data.name.clone(),
+                profession: data.profession_label_es().to_owned(),
+                pos: [
+                    vpos[0].floor() as i32,
+                    vpos[1].floor() as i32,
+                    vpos[2].floor() as i32,
+                ],
+                distance,
+                direction_es: cardinal_direction_es(ppos, vpos).to_owned(),
+                relation_es: relation_es.to_owned(),
+            });
+        }
+        entries.sort_by_key(|e| e.distance);
+        self.push_s2c(ServerToClient::OpenTracker {
+            mode: mode.to_owned(),
+            entries,
+        });
+    }
+
+    fn handle_tracker_select(
+        &self,
+        host: &mut dyn ServerHost,
+        player_uuid: u128,
+        entity_id: u32,
+        mode: &str,
+    ) {
+        let Some(player) = host.player(player_uuid) else {
+            return;
+        };
+        let ppos = player.entity().position(host).unwrap_or([0.0, 64.0, 0.0]);
+        let Some(ent) = host.entity(entity_id) else {
+            tell_player(host, player_uuid, "[MCA] Ese aldeano ya no está cargado.");
+            return;
+        };
+        let vname = self
+            .get_villager(host, entity_id)
+            .map(|d| d.name)
+            .unwrap_or_else(|| "Aldeano".to_owned());
+
+        if mode == "whistle" {
+            let dest = [ppos[0] + 1.5, ppos[1], ppos[2] + 1.5];
+            let _ = ent.teleport_to(host, dest, None);
+            let _ = player.play_sound(
+                host,
+                "minecraft:entity.experience_orb.pickup",
+                SoundSource::Neutral,
+                1.0,
+                1.6,
+            );
+            tell_player(host, player_uuid, format!("[MCA] Silbato: ¡{vname} acudió a tu lado!"));
+        } else if let Some(vpos) = ent.position(host) {
+            let dist = dist_sq(ppos, vpos).sqrt().round() as u32;
+            let dir = cardinal_direction_es(ppos, vpos);
+            let _ = player.play_sound(
+                host,
+                "minecraft:block.note_block.chime",
+                SoundSource::Players,
+                1.0,
+                1.2,
+            );
+            tell_player(
+                host,
+                player_uuid,
+                format!(
+                    "[MCA] 🧭 {vname} está a {dist} bloques al {dir} en ({}, {}, {}).",
+                    vpos[0].floor() as i32,
+                    vpos[1].floor() as i32,
+                    vpos[2].floor() as i32
+                ),
+            );
+        }
+    }
+
+    fn open_special_trades(
+        &self,
+        host: &mut dyn ServerHost,
+        player_uuid: u128,
+        entity_id: u32,
+        data: &VillagerData,
+    ) {
+        let offers = self
+            .catalog
+            .read()
+            .ok()
+            .map(|cat| cat.special_trades_for(&data.profession).to_vec())
+            .unwrap_or_default();
+        if offers.is_empty() {
+            tell_player(
+                host,
+                player_uuid,
+                format!("[MCA] {} no tiene ofertas disponibles en este momento.", data.name),
+            );
+            return;
+        }
+        self.push_s2c(ServerToClient::OpenSpecialTrades {
+            entity_id,
+            villager_name: data.name.clone(),
+            profession_label: data.profession_label_es().to_owned(),
+            offers,
+        });
+    }
+
+    fn execute_special_trade(
+        &self,
+        host: &mut dyn ServerHost,
+        player_uuid: u128,
+        entity_id: u32,
+        offer_id: &str,
+    ) {
+        let Some(player) = host.player(player_uuid) else {
+            return;
+        };
+        let is_creative = player.is_creative(host).unwrap_or(false);
+        let Some(data) = self.get_villager(host, entity_id) else {
+            return;
+        };
+        let offer = self
+            .catalog
+            .read()
+            .ok()
+            .and_then(|cat| {
+                cat.special_trades_for(&data.profession)
+                    .iter()
+                    .find(|o| o.id == offer_id)
+                    .cloned()
+            });
+        let Some(offer) = offer else {
+            return;
+        };
+
+        if !is_creative {
+            if count_player_item(host, player, &offer.wants_item) < offer.wants_count {
+                tell_player(
+                    host,
+                    player_uuid,
+                    format!(
+                        "[MCA] Necesitas {}x {} para este intercambio.",
+                        offer.wants_count, offer.wants_item
+                    ),
+                );
+                return;
+            }
+            let _ = take_player_item(host, player, &offer.wants_item, offer.wants_count);
+        }
+        if let Some(stack) = make_item_stack(host, &offer.gives_item, offer.gives_count) {
+            let _ = player.give_stack(host, stack);
+        }
+        let _ = player.play_sound(
+            host,
+            "minecraft:entity.villager.yes",
+            SoundSource::Neutral,
+            1.0,
+            1.0,
+        );
+        tell_player(
+            host,
+            player_uuid,
+            format!(
+                "[MCA] Intercambio completado con {}: recibiste {}x {}.",
+                data.name, offer.gives_count, offer.gives_item
+            ),
+        );
     }
 
     // ---- Main Server Tick ----

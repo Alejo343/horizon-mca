@@ -17,6 +17,7 @@ pub mod villager;
 use serde::{Deserialize, Serialize};
 
 use crate::books::BookViewData;
+use crate::catalog::SpecialTradeOffer;
 use crate::chores::Chore;
 use crate::family::{FamilyTreeSummary, MoveState};
 use crate::interaction::{Analysis, DialoguePromptData};
@@ -41,6 +42,38 @@ pub const MAX_NET_PAYLOAD_BYTES: usize = 30_000;
 /// Formatea un UUID `u128` como cadena hexadecimal de 32 caracteres para llaves JSON/NBT.
 pub fn uuid_hex(uuid: u128) -> String {
     format!("{uuid:032x}")
+}
+
+/// Entrada de un aldeano/familiar en la pantalla del Rastreador (`mca:villager_tracker`) o Silbato (`mca:whistle`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedVillagerEntry {
+    pub entity_id: u32,
+    pub name: String,
+    pub profession: String,
+    pub pos: [i32; 3],
+    pub distance: u32,
+    pub direction_es: String,
+    pub relation_es: String,
+}
+
+/// Calcula la dirección cardinal en español desde `from` hacia `to` (eje X=Este, Z=Sur en Minecraft).
+pub fn cardinal_direction_es(from: [f64; 3], to: [f64; 3]) -> &'static str {
+    let dx = to[0] - from[0];
+    let dz = to[2] - from[2];
+    if dx * dx + dz * dz < 1.0 {
+        return "Aquí";
+    }
+    let angle = dz.atan2(dx).to_degrees(); // 0=E, 90=S, -90=N, +-180=O
+    match angle {
+        a if (-22.5..22.5).contains(&a) => "Este",
+        a if (22.5..67.5).contains(&a) => "Sureste",
+        a if (67.5..112.5).contains(&a) => "Sur",
+        a if (112.5..157.5).contains(&a) => "Suroeste",
+        a if (-67.5..-22.5).contains(&a) => "Noreste",
+        a if (-112.5..-67.5).contains(&a) => "Norte",
+        a if (-157.5..-112.5).contains(&a) => "Noroeste",
+        _ => "Oeste",
+    }
 }
 
 /// Mensajes enviados del servidor al cliente sobre `mca:s2c`.
@@ -125,6 +158,18 @@ pub enum ServerToClient {
     },
     /// Abre la pantalla nativa de libro (`ExtendedBookScreen`) con título, autor y páginas 1:1.
     OpenBook { book: BookViewData },
+    /// Abre el Rastreador de aldeanos (`mode = "tracker"`) o el Silbato familiar (`mode = "whistle"`).
+    OpenTracker {
+        mode: String,
+        entries: Vec<TrackedVillagerEntry>,
+    },
+    /// Abre la tienda oficial de un Cultista o Aventurero (`data/mca/villager_trade/`).
+    OpenSpecialTrades {
+        entity_id: u32,
+        villager_name: String,
+        profession_label: String,
+        offers: Vec<SpecialTradeOffer>,
+    },
 }
 
 /// Mensajes enviados del cliente al servidor sobre `mca:c2s`.
@@ -163,6 +208,16 @@ pub enum ClientToServer {
     SelectDestiny {
         gender: Gender,
         destination: String,
+    },
+    /// Ejecuta una oferta de Cultista o Aventurero (`OpenSpecialTrades`).
+    ExecuteSpecialTrade {
+        entity_id: u32,
+        offer_id: String,
+    },
+    /// Selecciona un aldeano en la pantalla de Rastreador o Silbato (`OpenTracker`).
+    TrackerSelect {
+        entity_id: u32,
+        mode: String,
     },
     /// Notificación de cierre de `InteractScreen` (`InteractionCloseRequest`).
     CloseInteract { entity_id: u32 },

@@ -72,6 +72,26 @@ impl AgeStage {
         }
     }
 
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::Baby => "Bebé",
+            Self::Toddler => "Infante",
+            Self::Child => "Niño/a",
+            Self::Teen => "Adolescente",
+            Self::Adult => "Adulto/a",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Baby => Self::Toddler,
+            Self::Toddler => Self::Child,
+            Self::Child => Self::Teen,
+            Self::Teen => Self::Adult,
+            Self::Adult => Self::Baby,
+        }
+    }
+
     /// Escalas exactas de `AgeState.java` en MCA Reborn `8.2.3+26.3`.
     pub fn height_factor(self) -> f32 {
         match self {
@@ -928,14 +948,21 @@ impl VillagerData {
                 | "mca:guard"
                 | "mca:archer"
                 | "mca:outlaw"
-                | "mca:adventurer"
                 | "mca:mercenary"
         )
     }
 
+    pub fn is_special_trader(&self) -> bool {
+        matches!(self.profession.as_str(), "mca:cultist" | "mca:adventurer")
+    }
+
     /// Sincroniza la profesión vanilla real del aldeano (y actualiza su ropa si cambió).
+    /// Conserva profesiones especiales MCA (`mca:*`) para que el aldeano vanilla no las borre.
     pub fn sync_profession(&mut self, vanilla_profession: &str, catalog: &McaCatalog, seed: u64) -> bool {
         let norm = normalize_profession(vanilla_profession);
+        if self.profession.starts_with("mca:") && norm == "minecraft:none" {
+            return false;
+        }
         if norm == self.profession {
             return false;
         }
@@ -1142,9 +1169,39 @@ pub fn normalize_profession(raw: &str) -> String {
         "minecraft:none".to_owned()
     } else if t.contains(':') {
         t
+    } else if matches!(
+        t.as_str(),
+        "guard" | "archer" | "adventurer" | "cultist" | "outlaw" | "mercenary"
+    ) {
+        format!("mca:{t}")
     } else {
         format!("minecraft:{t}")
     }
+}
+
+/// Cicla profesiones para `mca:villager_editor` (incluyendo Cultista y Aventurero).
+pub fn next_editor_profession(current: &str) -> &'static str {
+    const ALL: &[&str] = &[
+        "minecraft:none",
+        "minecraft:farmer",
+        "minecraft:librarian",
+        "minecraft:cleric",
+        "minecraft:armorer",
+        "minecraft:weaponsmith",
+        "minecraft:toolsmith",
+        "minecraft:butcher",
+        "minecraft:cartographer",
+        "minecraft:fisherman",
+        "minecraft:fletcher",
+        "minecraft:leatherworker",
+        "minecraft:mason",
+        "minecraft:shepherd",
+        "mca:guard",
+        "mca:adventurer",
+        "mca:cultist",
+    ];
+    let idx = ALL.iter().position(|&p| p == current).unwrap_or(0);
+    ALL[(idx + 1) % ALL.len()]
 }
 
 pub fn profession_label_es(prof: &str) -> &'static str {
@@ -1166,6 +1223,7 @@ pub fn profession_label_es(prof: &str) -> &'static str {
         "mca:guard" => "Guardia",
         "mca:archer" => "Arquero",
         "mca:adventurer" => "Aventurero",
+        "mca:cultist" => "Cultista",
         "mca:mercenary" => "Mercenario",
         _ => "Aldeano",
     }
