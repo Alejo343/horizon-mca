@@ -20,7 +20,7 @@ mod server;
 mod ui;
 mod wire;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -28,13 +28,14 @@ use mod_api::{
     self, AddServerReloadListenersEvent, BlockChangedEvent, BlockMetadata, ClientHost,
     ClientPacketEvent, ClientPlayerLoggingInEvent, ClientPlayerLoggingOutEvent,
     ClientTickPostEvent, EntityInteractEvent, EntityJoinLevelEvent, EntityLeaveLevelEvent, Flow,
-    Hooks, HostSide, Identifier, InteractionResult, LevelHost, LivingDeathEvent,
+    Hooks, HostSide, Identifier, InteractionResult, LevelHost, LivingDeathEvent, NameTagOptions,
     PlayerAdvancementProgressEvent, PlayerContainerCloseEvent, PlayerLoggedInEvent,
     PlayerLoggedOutEvent, PlayerStartTrackingEvent, PlayerStopTrackingEvent, RegisterCommandsEvent,
     Registrar, RegistrationContext, ReloadContext, RenderLivingPreEvent, RightClickBlockEvent,
     RightClickItemEvent, ScreenClosingEvent, ScreenKeyPressedPreEvent,
     ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, ServerHost, ServerStartedEvent,
     ServerStoppedEvent, ServerTickEvent, ServerTickPhase, ServerboundPlayPacket,
+    SubmitCustomGeometryEvent, Text,
 };
 
 use crate::core::chores::Chore;
@@ -46,7 +47,8 @@ use crate::core::{
 };
 use crate::server::McaServerState;
 use crate::ui::{
-    DestinyUiState, InteractUiState, KeyResult, MOD_SCREEN_ID, PendingClientAction, ScreenPage,
+    BookUiState, DestinyUiState, InteractUiState, KeyResult, MOD_SCREEN_ID, PendingClientAction,
+    ScreenPage,
 };
 
 #[derive(Default)]
@@ -55,6 +57,8 @@ struct McaStarlingMod {
     server: Arc<McaServerState>,
     /// Aldeanos sincronizados por el servidor para renderizado humanoide 3D (`render_living_pre`).
     synced_villagers: RwLock<HashMap<u32, VillagerData>>,
+    /// Instancias visibles de `mca:grim_reaper` para dibujar su nametag en `submit_custom_geometry`.
+    visible_reapers: RwLock<HashSet<u32>>,
     /// Estado de la pantalla modal activa (`InteractScreen`, `BlueprintScreen`, `DestinyScreen`).
     client_ui: RwLock<Option<InteractUiState>>,
     /// Acciones diferidas al siguiente `client_tick_post` (para hooks de solo lectura como `screen_closing`).
@@ -190,6 +194,7 @@ impl McaStarlingMod {
                         blueprint: None,
                         blueprint_tab: 0,
                         destiny: None,
+                        book: None,
                         last_speech: None,
                         last_delta: None,
                         last_analysis: prev_analysis,
@@ -323,6 +328,7 @@ impl McaStarlingMod {
                         blueprint: None,
                         blueprint_tab: 0,
                         destiny: None,
+                        book: None,
                         last_speech: None,
                         last_delta: None,
                         last_analysis: None,
@@ -363,6 +369,7 @@ impl McaStarlingMod {
                             blueprint: Some(summary),
                             blueprint_tab: 0,
                             destiny: None,
+                            book: None,
                             last_speech: notice,
                             last_delta: None,
                             last_analysis: None,
@@ -403,6 +410,42 @@ impl McaStarlingMod {
                             player_name,
                             gender,
                             village_name,
+                        }),
+                        book: None,
+                        last_speech: None,
+                        last_delta: None,
+                        last_analysis: None,
+                    });
+                }
+                if !host.mod_screen_open(MOD_SCREEN_ID) {
+                    self.queue_action(PendingClientAction::OpenScreen);
+                }
+            }
+            ServerToClient::OpenBook { book } => {
+                if let Ok(mut ui_guard) = self.client_ui.write() {
+                    *ui_guard = Some(InteractUiState {
+                        entity_id: 0,
+                        villager: VillagerData::default(),
+                        player_hearts: 0,
+                        relationship: RelationshipState::Single,
+                        spouse_name: None,
+                        father_name: None,
+                        mother_name: None,
+                        can_trade: false,
+                        move_state: MoveState::Move,
+                        chore: Chore::None,
+                        is_guard: false,
+                        held_item: None,
+                        page: ScreenPage::Book,
+                        in_gift_mode: false,
+                        dialogue: None,
+                        family_tree: None,
+                        blueprint: None,
+                        blueprint_tab: 0,
+                        destiny: None,
+                        book: Some(BookUiState {
+                            data: book,
+                            page_index: 0,
                         }),
                         last_speech: None,
                         last_delta: None,
@@ -603,6 +646,9 @@ impl Hooks for McaStarlingMod {
         if let Ok(mut map) = self.synced_villagers.write() {
             map.clear();
         }
+        if let Ok(mut set) = self.visible_reapers.write() {
+            set.clear();
+        }
         if let Ok(mut ui_guard) = self.client_ui.write() {
             *ui_guard = None;
         }
@@ -616,6 +662,9 @@ impl Hooks for McaStarlingMod {
         self.server.local_server_active.store(false, Ordering::Relaxed);
         if let Ok(mut map) = self.synced_villagers.write() {
             map.clear();
+        }
+        if let Ok(mut set) = self.visible_reapers.write() {
+            set.clear();
         }
         if let Ok(mut ui_guard) = self.client_ui.write() {
             *ui_guard = None;
@@ -665,6 +714,9 @@ impl Hooks for McaStarlingMod {
         event: &mut RenderLivingPreEvent<'_>,
     ) -> Flow {
         if event.entity.kind == "mca:grim_reaper" {
+            if let Ok(mut set) = self.visible_reapers.write() {
+                set.insert(event.entity.id);
+            }
             if renderer::submit_grim_reaper(event.draw, event.entity) {
                 return Flow::Cancel;
             }
@@ -681,6 +733,94 @@ impl Hooks for McaStarlingMod {
             return Flow::Cancel;
         }
         Flow::Continue
+    }
+
+    fn submit_custom_geometry(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut SubmitCustomGeometryEvent<'_>,
+    ) {
+        // Como `render_living_pre` cancela el render vanilla para sustituir el modelo por el
+        // humanoide 3D 64x64, Sunrise también omite el nametag vanilla; lo dibujamos aquí
+        // de forma idéntica a vanilla (`WorldDrawContext::name_tag`) tanto online como offline.
+        let cam = event.view.camera.position;
+        let alpha = event.view.partial_tick;
+        let max_dist_sq = 32.0 * 32.0;
+        let opts = NameTagOptions::new(true, true, 0xFF);
+
+        let villagers: Vec<(u32, String, f64)> = self
+            .synced_villagers
+            .read()
+            .ok()
+            .map(|map| {
+                map.iter()
+                    .map(|(&id, d)| {
+                        let h = if d.sleeping_facing.is_some() {
+                            0.65
+                        } else {
+                            1.95 * (d.age_stage.height_factor() as f64)
+                        };
+                        (id, d.name.clone(), h)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for (eid, fallback_name, height) in villagers {
+            let Some(ent) = host.entity(eid) else {
+                continue;
+            };
+            let Some(pos) = ent.position_at(host, alpha).or_else(|| ent.position(host)) else {
+                continue;
+            };
+            let dx = pos[0] - cam[0];
+            let dy = pos[1] - cam[1];
+            let dz = pos[2] - cam[2];
+            if dx * dx + dy * dy + dz * dz > max_dist_sq {
+                continue;
+            }
+            let label = ent
+                .name(host)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_name);
+            let _ = event
+                .draw
+                .name_tag([pos[0], pos[1] + height, pos[2]], &Text::literal(label), opts);
+        }
+
+        let reapers: Vec<u32> = self
+            .visible_reapers
+            .read()
+            .ok()
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        let mut stale_reapers = Vec::new();
+        for rid in reapers {
+            let Some(ent) = host.entity(rid) else {
+                stale_reapers.push(rid);
+                continue;
+            };
+            let Some(pos) = ent.position_at(host, alpha).or_else(|| ent.position(host)) else {
+                continue;
+            };
+            let dx = pos[0] - cam[0];
+            let dy = pos[1] - cam[1];
+            let dz = pos[2] - cam[2];
+            if dx * dx + dy * dy + dz * dz <= 48.0 * 48.0 {
+                let _ = event.draw.name_tag(
+                    [pos[0], pos[1] + 2.35, pos[2]],
+                    &Text::literal("La Parca"),
+                    opts,
+                );
+            }
+        }
+        if !stale_reapers.is_empty()
+            && let Ok(mut set) = self.visible_reapers.write()
+        {
+            for rid in stale_reapers {
+                set.remove(&rid);
+            }
+        }
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {

@@ -31,6 +31,7 @@ use horizon_client::mod_api::{
     RegisterCommandsEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, ServerReloadListenerApplyEvent,
     StackData, Tag, Text, TickEvent, UseItemEvent, UseItemOnEvent,
 };
+use mca_core::books::{build_book_view, is_lore_book_item};
 use mca_core::catalog::{McaCatalog, Rng64};
 use mca_core::chores::{
     Chore, StoredStack, VILLAGER_INVENTORY_SIZE, harvestable_crop, hunting_drops, inv_add_item,
@@ -63,7 +64,8 @@ use mca_core::{
 };
 
 use crate::ui::{
-    DestinyUiState, InteractUiState, KeyResult, MOD_SCREEN_ID, PendingClientAction, ScreenPage,
+    BookUiState, DestinyUiState, InteractUiState, KeyResult, MOD_SCREEN_ID, PendingClientAction,
+    ScreenPage,
 };
 
 const LISTENER_NAMES: &str = "mca:names";
@@ -280,6 +282,8 @@ struct McaMod {
     /// Horizon intercambia al jugador fuera de `server_players` durante `use_item`, por lo que `net_send_to_player`
     /// y `open_menu` deben ejecutarse en `tick()`.
     pending_bp_opens: Mutex<Vec<(u128, bool)>>,
+    /// Cola diferida 1 tick para abrir libros de lore MCA (`mca:book_*`).
+    pending_book_opens: Mutex<Vec<(u128, String)>>,
     /// Ventana activa del menú cofre de Plano de Aldea en Starling (`player_uuid -> window_id`).
     active_bp_menus: RwLock<HashMap<u128, i32>>,
     /// Cola diferida `(player_uuid, trigger_tick)` para abrir `DestinyScreen` (PC) o menú Destino (Starling).
@@ -3180,6 +3184,14 @@ impl Hooks for McaMod {
             }
             return Flow::Cancel;
         }
+        if is_lore_book_item(held) {
+            if let Ok(mut q) = self.pending_book_opens.lock()
+                && !q.iter().any(|(u, _)| *u == player.uuid)
+            {
+                q.push((player.uuid, held.to_owned()));
+            }
+            return Flow::Cancel;
+        }
 
         // 1. Ritual oficial de invocación de La Parca (`ReaperSpawner.java`): encender bloque de esmeralda
         if clicked == "minecraft:emerald_block"
@@ -3394,6 +3406,15 @@ impl Hooks for McaMod {
 
     fn use_item(&self, host: &mut dyn Host, event: &mut UseItemEvent<'_>) -> Flow {
         let item_id = event.stack.item.as_ref();
+        if is_lore_book_item(item_id) {
+            if let Some(player) = host.acting_player()
+                && let Ok(mut q) = self.pending_book_opens.lock()
+                && !q.iter().any(|(u, _)| *u == player.uuid)
+            {
+                q.push((player.uuid, item_id.to_owned()));
+            }
+            return Flow::Cancel;
+        }
         if !matches!(
             item_id,
             "mca:baby_boy"
@@ -3925,6 +3946,50 @@ impl Hooks for McaMod {
                 && let Ok(mut map) = self.active_bp_menus.write()
             {
                 map.insert(pu, window);
+            }
+        }
+
+        // 1C-bis. Abrir libros de lore MCA (`mca:book_*`) diferidos 1 tick
+        let book_reqs: Vec<(u128, String)> = {
+            if let Ok(mut q) = self.pending_book_opens.lock() {
+                if q.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut *q)
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        for (pu, item_id) in book_reqs {
+            let book_opt = self
+                .catalog
+                .read()
+                .ok()
+                .and_then(|cat| build_book_view(&item_id, &cat.lang));
+            if let Some(book) = book_opt {
+                let is_native = self
+                    .native_clients
+                    .read()
+                    .ok()
+                    .is_some_and(|set| set.contains(&pu));
+                if is_native {
+                    let pkt = ServerToClient::OpenBook { book };
+                    if let Ok(bytes) = encode_message(&pkt) {
+                        let _ = host.net_send_to_player(pu, CHANNEL_S2C, &bytes);
+                    }
+                } else {
+                    host.tell(
+                        pu,
+                        Text::literal(format!("=== {} (por {}) ===", book.title, book.author)),
+                    );
+                    for (idx, p) in book.pages.iter().skip(1).take(3).enumerate() {
+                        host.tell(
+                            pu,
+                            Text::literal(format!("[Pág. {}] {}", idx + 1, p.replace('\n', " "))),
+                        );
+                    }
+                }
             }
         }
 
@@ -6202,6 +6267,7 @@ impl Hooks for McaMod {
                         blueprint: None,
                         blueprint_tab: 0,
                         destiny: None,
+                        book: None,
                         last_speech: None,
                         last_delta: None,
                         last_analysis: prev_analysis,
@@ -6333,6 +6399,7 @@ impl Hooks for McaMod {
                         blueprint: None,
                         blueprint_tab: 0,
                         destiny: None,
+                        book: None,
                         last_speech: Some("Editor de apariencia: elige pelo, color, ropa u ojos.".to_owned()),
                         last_delta: None,
                         last_analysis: None,
@@ -6370,6 +6437,7 @@ impl Hooks for McaMod {
                         blueprint: Some(summary),
                         blueprint_tab: prev_tab,
                         destiny: None,
+                        book: None,
                         last_speech: notice,
                         last_delta: None,
                         last_analysis: None,
@@ -6408,6 +6476,42 @@ impl Hooks for McaMod {
                             player_name,
                             gender,
                             village_name,
+                        }),
+                        book: None,
+                        last_speech: None,
+                        last_delta: None,
+                        last_analysis: None,
+                    });
+                }
+                if !host.mod_screen_open(MOD_SCREEN_ID) {
+                    self.queue_client_action(PendingClientAction::OpenScreen);
+                }
+            }
+            ServerToClient::OpenBook { book } => {
+                if let Ok(mut ui_guard) = self.client_ui.write() {
+                    *ui_guard = Some(InteractUiState {
+                        entity_id: 0,
+                        villager: VillagerData::default(),
+                        player_hearts: 0,
+                        relationship: RelationshipState::Single,
+                        spouse_name: None,
+                        father_name: None,
+                        mother_name: None,
+                        can_trade: false,
+                        move_state: MoveState::Move,
+                        chore: mca_core::chores::Chore::None,
+                        is_guard: false,
+                        held_item: None,
+                        page: ScreenPage::Book,
+                        in_gift_mode: false,
+                        dialogue: None,
+                        family_tree: None,
+                        blueprint: None,
+                        blueprint_tab: 0,
+                        destiny: None,
+                        book: Some(BookUiState {
+                            data: book,
+                            page_index: 0,
                         }),
                         last_speech: None,
                         last_delta: None,

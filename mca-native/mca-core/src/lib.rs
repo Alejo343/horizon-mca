@@ -3,6 +3,7 @@
 //! Mantiene la lógica de negocio 1:1 de MCA Reborn 8.2.3+26.3: aldeanos, catálogos,
 //! diálogos, regalos, árbol genealógico, bebés con herencia genética, MoveState y protocolo.
 
+pub mod books;
 pub mod catalog;
 pub mod chores;
 pub mod eye_genetics;
@@ -15,6 +16,7 @@ pub mod villager;
 
 use serde::{Deserialize, Serialize};
 
+use crate::books::BookViewData;
 use crate::chores::Chore;
 use crate::family::{FamilyTreeSummary, MoveState};
 use crate::interaction::{Analysis, DialoguePromptData};
@@ -121,6 +123,8 @@ pub enum ServerToClient {
         gender: Gender,
         village_name: Option<String>,
     },
+    /// Abre la pantalla nativa de libro (`ExtendedBookScreen`) con título, autor y páginas 1:1.
+    OpenBook { book: BookViewData },
 }
 
 /// Mensajes enviados del cliente al servidor sobre `mca:c2s`.

@@ -188,8 +188,14 @@ impl McaLangBank {
             let Some(obj) = value.as_object() else {
                 continue;
             };
-            let is_es = id.ends_with("/es_es") || id.ends_with(":es_es") || id == "es_es";
-            let is_en = id.ends_with("/en_us") || id.ends_with(":en_us") || id == "en_us";
+            let is_es = id.ends_with("/es_es")
+                || id.ends_with(":es_es")
+                || id.ends_with("_es_es")
+                || id == "es_es";
+            let is_en = id.ends_with("/en_us")
+                || id.ends_with(":en_us")
+                || id.ends_with("_en_us")
+                || id == "en_us";
             if !is_es && !is_en {
                 continue;
             }

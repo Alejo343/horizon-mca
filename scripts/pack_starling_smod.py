@@ -22,6 +22,7 @@ STARLING_DIR = ROOT / "mca-starling"
 
 UI_ADAPTER = """use mod_api::{ClientHost, DrawContext, Identifier, ScreenView};
 use crate::core::ClientToServer;
+use crate::core::books::{BookTheme, BookViewData};
 use crate::core::chores::Chore;
 use crate::core::family::{FamilyTreeSummary, MoveState};
 use crate::core::interaction::{Analysis, DialoguePromptData};

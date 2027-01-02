@@ -10,6 +10,7 @@
 
 use horizon_client::mod_api::{Host, HudBatch, NativeScreenView, Text};
 use mca_core::ClientToServer;
+use mca_core::books::{BookTheme, BookViewData};
 use mca_core::chores::Chore;
 use mca_core::family::{FamilyTreeSummary, MoveState};
 use mca_core::interaction::{Analysis, DialoguePromptData};
@@ -39,6 +40,14 @@ pub enum ScreenPage {
     FamilyTree,
     Blueprint,
     Destiny,
+    Book,
+}
+
+/// Estado para `ExtendedBookScreen` (`OpenBook`).
+#[derive(Clone, Debug)]
+pub struct BookUiState {
+    pub data: BookViewData,
+    pub page_index: usize,
 }
 
 /// Estado para `DestinyScreen` (`OpenDestiny`).
@@ -71,6 +80,7 @@ pub struct InteractUiState {
     pub blueprint: Option<BlueprintSummary>,
     pub blueprint_tab: u8,
     pub destiny: Option<DestinyUiState>,
+    pub book: Option<BookUiState>,
     pub last_speech: Option<String>,
     pub last_delta: Option<(i32, bool)>,
     pub last_analysis: Option<Analysis>,
@@ -405,6 +415,38 @@ fn build_buttons(screen_rect: [f32; 4], state: &InteractUiState) -> Vec<McaButto
                 });
             }
         }
+        ScreenPage::Book => {
+            let cx = rx + rw * 0.5;
+            let cy = ry + rh * 0.5;
+            let panel_w = 236.0;
+            let panel_h = 186.0;
+            let bx = (cx - panel_w * 0.5).floor();
+            let by = (cy - panel_h * 0.5).floor();
+            let btn_y = by + panel_h + 6.0;
+            let (cur, total) = state
+                .book
+                .as_ref()
+                .map(|b| (b.page_index, b.data.pages.len()))
+                .unwrap_or((0, 1));
+            out.push(McaButtonRect {
+                id: "book.prev",
+                label: "< Anterior",
+                rect: [bx, btn_y, 74.0, 20.0],
+                active: cur > 0,
+            });
+            out.push(McaButtonRect {
+                id: "close",
+                label: "Cerrar",
+                rect: [cx - 38.0, btn_y, 76.0, 20.0],
+                active: true,
+            });
+            out.push(McaButtonRect {
+                id: "book.next",
+                label: "Siguiente >",
+                rect: [bx + panel_w - 74.0, btn_y, 74.0, 20.0],
+                active: cur + 1 < total,
+            });
+        }
     }
     out
 }
@@ -532,6 +574,44 @@ fn age_or_profession_label(villager: &VillagerData) -> String {
     }
 }
 
+fn wrap_paragraphs(host: &dyn Host, text: &str, max_width: f32, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw_para in text.split('\n') {
+        if lines.len() >= max_lines {
+            break;
+        }
+        let para = raw_para.trim();
+        if para.is_empty() {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        let mut current = String::new();
+        for word in para.split_whitespace() {
+            let candidate = if current.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{current} {word}")
+            };
+            if host.text_width(&candidate) <= max_width || current.is_empty() {
+                current = candidate;
+            } else {
+                lines.push(current);
+                if lines.len() >= max_lines {
+                    current = String::new();
+                    break;
+                }
+                current = word.to_owned();
+            }
+        }
+        if !current.is_empty() && lines.len() < max_lines {
+            lines.push(current);
+        }
+    }
+    lines
+}
+
 /// Dibuja `InteractScreen` fiel a MCA Reborn 8.2.3+26.3.
 pub fn render_interact_screen(
     host: &dyn Host,
@@ -541,6 +621,90 @@ pub fn render_interact_screen(
 ) {
     let [rx, ry, rw, rh] = screen.rect;
     let mouse = screen.mouse;
+
+    // Modo independiente `ExtendedBookScreen` (`mca:book_*`)
+    if state.page == ScreenPage::Book {
+        let cx = rx + rw * 0.5;
+        let cy = ry + rh * 0.5;
+        let panel_w = 236.0;
+        let panel_h = 186.0;
+        let bx = (cx - panel_w * 0.5).floor();
+        let by = (cy - panel_h * 0.5).floor();
+
+        let (bg, border, title_col, body_col, sub_col, shadow) = match state
+            .book
+            .as_ref()
+            .map(|b| b.data.theme)
+            .unwrap_or_default()
+        {
+            BookTheme::Parchment => (0xF2F3_E7C8, 0xFF8C_6D46, 0x3B2314, 0x22170F, 0x6B5038, false),
+            BookTheme::Death => (0xF016_141E, 0xFF7B_6699, 0xE6D8FF, 0xF0F0F5, 0xA89EC0, true),
+            BookTheme::Blueprint => (0xF012_2B52, 0xFF7E_B2FF, 0xFFFFFF, 0xE6F2FF, 0xA0C4EE, true),
+            BookTheme::Cult => (0xF2E8_D9BE, 0xFF7A_1818, 0x7A0E0E, 0x5E0B0B, 0x8A2E2E, false),
+        };
+
+        host.fill(batch, [bx, by, panel_w, panel_h], bg);
+        host.fill(batch, [bx, by, panel_w, 2.0], border);
+        host.fill(batch, [bx, by + panel_h - 2.0, panel_w, 2.0], border);
+        host.fill(batch, [bx, by, 2.0, panel_h], border);
+        host.fill(batch, [bx + panel_w - 2.0, by, 2.0, panel_h], border);
+
+        if let Some(ref bstate) = state.book {
+            let total = bstate.data.pages.len().max(1);
+            let idx = bstate.page_index.min(total - 1);
+            let page_lbl = format!("Pagina {} / {}", idx + 1, total);
+            let plw = host.text_width(&page_lbl);
+            host.text(
+                batch,
+                &page_lbl,
+                [bx + panel_w - plw - 10.0, by + 8.0],
+                sub_col,
+                shadow,
+            );
+
+            if idx == 0 {
+                // Portada centrada (`TitlePage`)
+                let title_lines = wrap_paragraphs(host, &bstate.data.title, panel_w - 28.0, 3);
+                let mut ty = by + 56.0;
+                for line in &title_lines {
+                    let lw = host.text_width(line);
+                    host.text(batch, line, [cx - lw * 0.5, ty], title_col, shadow);
+                    ty += 13.0;
+                }
+                host.fill(batch, [cx - 64.0, ty + 6.0, 128.0, 1.0], border);
+                let author_lbl = format!("por {}", bstate.data.author);
+                let aw = host.text_width(&author_lbl);
+                host.text(batch, &author_lbl, [cx - aw * 0.5, ty + 16.0], sub_col, shadow);
+
+                if total > 1 {
+                    let hint = "Pulsa 'Siguiente >' para leer";
+                    let hw = host.text_width(hint);
+                    host.text(batch, hint, [cx - hw * 0.5, by + panel_h - 20.0], sub_col, shadow);
+                }
+            } else if let Some(body) = bstate.data.pages.get(idx) {
+                let header = wrap_lines(host, &bstate.data.title, panel_w - plw - 24.0, 1);
+                if let Some(h) = header.first() {
+                    host.text(batch, h, [bx + 10.0, by + 8.0], sub_col, shadow);
+                }
+                host.fill(batch, [bx + 10.0, by + 20.0, panel_w - 20.0, 1.0], border);
+
+                let lines = wrap_paragraphs(host, body, panel_w - 22.0, 14);
+                let mut ly = by + 26.0;
+                for line in &lines {
+                    if !line.is_empty() {
+                        host.text(batch, line, [bx + 11.0, ly], body_col, shadow);
+                    }
+                    ly += 10.5;
+                }
+            }
+        }
+
+        let buttons = build_buttons(screen.rect, state);
+        for btn in &buttons {
+            draw_vanilla_button(host, batch, btn, mouse);
+        }
+        return;
+    }
 
     // Modo independiente `BlueprintScreen` (`mca:blueprint`)
     if state.page == ScreenPage::Blueprint {
@@ -1170,6 +1334,20 @@ pub fn handle_click(
                         destination: dest,
                     }));
                 }
+                "book.prev" => {
+                    if let Some(ref mut b) = state.book {
+                        b.page_index = b.page_index.saturating_sub(1);
+                    }
+                    return None;
+                }
+                "book.next" => {
+                    if let Some(ref mut b) = state.book
+                        && b.page_index + 1 < b.data.pages.len()
+                    {
+                        b.page_index += 1;
+                    }
+                    return None;
+                }
                 "close" => {
                     return Some(PendingClientAction::CloseScreen);
                 }
@@ -1216,6 +1394,22 @@ pub fn handle_key(state: &mut InteractUiState, key: &str, repeat: bool) -> KeyRe
             return KeyResult::Consume(None);
         }
         return KeyResult::PassThrough;
+    }
+    if state.page == ScreenPage::Book {
+        if !repeat && (k == "key.keyboard.left" || k == "left") {
+            if let Some(ref mut b) = state.book {
+                b.page_index = b.page_index.saturating_sub(1);
+            }
+            return KeyResult::Consume(None);
+        }
+        if !repeat && (k == "key.keyboard.right" || k == "right") {
+            if let Some(ref mut b) = state.book
+                && b.page_index + 1 < b.data.pages.len()
+            {
+                b.page_index += 1;
+            }
+            return KeyResult::Consume(None);
+        }
     }
     if is_e && !state.in_gift_mode {
         return KeyResult::Consume(Some(PendingClientAction::CloseScreen));

@@ -19,6 +19,7 @@ use mod_api::{
 };
 use serde_json::Value;
 
+use crate::core::books::{build_book_view, is_lore_book_item};
 use crate::core::catalog::{McaCatalog, Rng64};
 use crate::core::chores::{
     Chore, StoredStack, VILLAGER_INVENTORY_SIZE, harvestable_crop, hunting_drops, inv_add_item,
@@ -1852,6 +1853,14 @@ impl McaServerState {
             }
             return true;
         }
+        if is_lore_book_item(&held) {
+            if let Ok(cat) = self.catalog.read()
+                && let Some(book) = build_book_view(&held, &cat.lang)
+            {
+                self.push_s2c(ServerToClient::OpenBook { book });
+            }
+            return true;
+        }
 
         if clicked == "minecraft:emerald_block"
             && matches!(
@@ -1962,6 +1971,14 @@ impl McaServerState {
         stack: &ItemStack,
     ) -> bool {
         let item_id = item_id_of_stack(host, stack);
+        if is_lore_book_item(&item_id) {
+            if let Ok(cat) = self.catalog.read()
+                && let Some(book) = build_book_view(&item_id, &cat.lang)
+            {
+                self.push_s2c(ServerToClient::OpenBook { book });
+            }
+            return true;
+        }
         if !matches!(
             item_id.as_str(),
             "mca:baby_boy"
