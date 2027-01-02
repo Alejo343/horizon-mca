@@ -1,6 +1,6 @@
 id = "mca"
-name = "Minecraft Comes Alive (Starling)"
-version = "1.0.0"
+name = "Minecraft Comes Alive (Horizon MCA)"
+version = "1.1.0"
 description = "Port fiel 1:1 de Minecraft Comes Alive Reborn 8.2.3+26.3 para Starling Android / Sunrise 26.3 (Un Jugador offline completo, multijugador con servidor Horizon 26.3, modelos 3D 64x64, ojos mendelianos y pantallas nativas tactiles)."
 authors = ["horizon-mca", "MCA Reborn contributors (GPL-3.0)"]
 side = "both"
