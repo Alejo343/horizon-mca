@@ -19,6 +19,15 @@ pub const VILLAGER_SCHEMA_VERSION: u16 = 2;
 pub const MOOD_MIN_LEVEL: i32 = -15;
 pub const MOOD_MAX_LEVEL: i32 = 15;
 
+/// Constantes exactas de infección progresiva (`Infectable.java` y `Config.java` en MCA Reborn `8.2.3+26.3`).
+pub const INITIAL_INFECTION_AMOUNT: f32 = 0.001;
+pub const FEVER_THRESHOLD: f32 = 0.2;
+pub const BABBLING_THRESHOLD: f32 = 0.6;
+pub const ZOMBIE_BITE_INFECTION_CHANCE: f32 = 0.05;
+pub const INFECTION_TIME_TICKS: f32 = 72_000.0;
+/// Duración de la curación de un aldeano zombi tras darle manzana dorada (10 s).
+pub const ZOMBIE_CURE_TICKS: u32 = 200;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gender {
@@ -32,6 +41,13 @@ impl Gender {
         match self {
             Self::Male => "mca:male_villager",
             Self::Female => "mca:female_villager",
+        }
+    }
+
+    pub fn zombie_entity_kind(self) -> &'static str {
+        match self {
+            Self::Male => "mca:male_zombie_villager",
+            Self::Female => "mca:female_zombie_villager",
         }
     }
 
@@ -680,11 +696,21 @@ impl Genetics {
 
     /// Color exacto de piel muestreando `villager_skin.png` (`ColorPalette.SKIN`), respetando `ALBINISM`.
     pub fn skin_rgb(&self, traits: &[Trait]) -> u32 {
-        if traits.contains(&Trait::Albinism) {
-            palette::skin_color(0.0, 0.0, 0.0)
+        self.skin_rgb_infected(traits, 0.0)
+    }
+
+    /// Color exacto de piel con desplazamiento verdoso por infección (`SkinExporter.getSkinColor` -> `ColorPalette.SKIN.getColor`).
+    pub fn skin_rgb_infected(&self, traits: &[Trait], infection_progress: f32) -> u32 {
+        let albinism = if traits.contains(&Trait::Albinism) {
+            0.1
         } else {
-            palette::skin_color(self.melanin, self.hemoglobin, 0.0)
-        }
+            1.0
+        };
+        palette::skin_color(
+            self.melanin * albinism,
+            self.hemoglobin * albinism,
+            infection_progress.clamp(0.0, 1.0),
+        )
     }
 
     /// Color exacto de cabello muestreando `villager_hair.png` (`ColorPalette.HAIR`), respetando `ALBINISM`.
@@ -813,6 +839,15 @@ pub struct VillagerData {
     /// Dirección de cama mientras duerme (`1=north`, `2=south`, `3=west`, `4=east`), `None` si está despierto.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleeping_facing: Option<u8>,
+    /// Si el aldeano ya está zombificado (`ZombieVillagerEntityMCA`).
+    #[serde(default)]
+    pub is_zombie: bool,
+    /// Progreso de infección (`Infectable.java`: `0.0` sano, `0.001..1.0` infectado, `>= 1.0` conversión).
+    #[serde(default)]
+    pub infection_progress: f32,
+    /// Ticks restantes de curación activa tras recibir una manzana dorada (`0` = sin curación en curso).
+    #[serde(default)]
+    pub cure_ticks: u32,
 }
 
 fn default_schema() -> u16 {
@@ -855,6 +890,9 @@ impl Default for VillagerData {
             is_guard: false,
             inventory: Vec::new(),
             sleeping_facing: None,
+            is_zombie: false,
+            infection_progress: 0.0,
+            cure_ticks: 0,
         }
     }
 }
@@ -929,12 +967,84 @@ impl VillagerData {
             is_guard: false,
             inventory: Vec::new(),
             sleeping_facing: None,
+            is_zombie: false,
+            infection_progress: 0.0,
+            cure_ticks: 0,
         }
     }
 
     /// Genera un perfil completo de aldeano MCA con valores por defecto (pradera, Y=64).
     pub fn generate(seed: u64, gender: Gender, profession: &str, catalog: &McaCatalog) -> Self {
         Self::generate_in_world(seed, gender, profession, catalog, None, 64.0)
+    }
+
+    /// Progreso efectivo de infección para renderizado (`1.0` si ya es zombi).
+    pub fn effective_infection(&self) -> f32 {
+        if self.is_zombie {
+            1.0
+        } else {
+            self.infection_progress.clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn is_infected(&self) -> bool {
+        self.is_zombie || self.infection_progress >= INITIAL_INFECTION_AMOUNT
+    }
+
+    pub fn has_fever(&self) -> bool {
+        !self.is_zombie && self.infection_progress >= FEVER_THRESHOLD
+    }
+
+    pub fn is_babbling(&self) -> bool {
+        self.is_zombie || self.infection_progress >= BABBLING_THRESHOLD
+    }
+
+    /// Inicia la infección progresiva si el aldeano aún no está infectado (`Infectable.setInfected`).
+    pub fn infect(&mut self) -> bool {
+        if self.is_zombie || self.infection_progress >= INITIAL_INFECTION_AMOUNT {
+            return false;
+        }
+        self.infection_progress = INITIAL_INFECTION_AMOUNT;
+        true
+    }
+
+    /// Avanza `dt_ticks` de infección (`1.0 / INFECTION_TIME_TICKS` por tick). Devuelve `true` al alcanzar `1.0`.
+    pub fn advance_infection(&mut self, dt_ticks: u32) -> bool {
+        if self.is_zombie || self.infection_progress < INITIAL_INFECTION_AMOUNT {
+            return false;
+        }
+        self.infection_progress =
+            (self.infection_progress + (dt_ticks as f32) / INFECTION_TIME_TICKS).min(1.0);
+        self.infection_progress >= 1.0
+    }
+
+    /// Cura por completo la infección y la zombificación, preservando toda la identidad y genética.
+    pub fn cure(&mut self) {
+        self.is_zombie = false;
+        self.infection_progress = 0.0;
+        self.cure_ticks = 0;
+    }
+
+    /// Distorsiona el habla cuando el aldeano supera `BABBLING_THRESHOLD` (`0.6`) o está zombificado.
+    pub fn babble_speech(&self, text: &str) -> String {
+        if !self.is_babbling() {
+            return text.to_owned();
+        }
+        if self.is_zombie {
+            return "Grrr... ceree... brooos... *gruñido*".to_owned();
+        }
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let mut out = Vec::with_capacity(words.len() + 1);
+        for (i, w) in words.iter().enumerate() {
+            if i % 3 == 1 {
+                out.push("*cof*");
+            } else if i % 4 == 2 {
+                out.push("grrr...");
+            } else {
+                out.push(w);
+            }
+        }
+        out.join(" ")
     }
 
     /// Indica si este aldeano puede comerciar (`VillagerEntityMCA.canTradeWithProfession`).
@@ -1023,9 +1133,13 @@ impl VillagerData {
     }
 
     pub fn fallback_for_entity(entity_id: u32, kind: &str) -> Self {
+        let is_zombie = matches!(
+            kind,
+            "mca:male_zombie_villager" | "mca:female_zombie_villager" | "minecraft:zombie_villager"
+        );
         let gender = match kind {
-            "mca:male_villager" => Gender::Male,
-            "mca:female_villager" => Gender::Female,
+            "mca:male_villager" | "mca:male_zombie_villager" => Gender::Male,
+            "mca:female_villager" | "mca:female_zombie_villager" => Gender::Female,
             _ => {
                 if (entity_id & 1) == 0 {
                     Gender::Male
@@ -1035,12 +1149,17 @@ impl VillagerData {
             }
         };
         let catalog = McaCatalog::new();
-        Self::generate(
+        let mut data = Self::generate(
             (entity_id as u64).wrapping_mul(0x517C_C1B7_2722_0A95),
             gender,
             "minecraft:none",
             &catalog,
-        )
+        );
+        if is_zombie {
+            data.is_zombie = true;
+            data.infection_progress = 1.0;
+        }
+        data
     }
 
     pub fn is_slim(&self) -> bool {
@@ -1269,5 +1388,28 @@ mod tests {
         assert!(v.sync_profession("minecraft:librarian", &cat, 2));
         assert!(v.can_trade());
         assert_eq!(v.profession_label_es(), "Bibliotecario");
+    }
+
+    #[test]
+    fn infection_progresses_tints_skin_and_cures_cleanly() {
+        let cat = McaCatalog::new();
+        let mut v = VillagerData::generate(7, Gender::Male, "minecraft:farmer", &cat);
+        let healthy_rgb = v.genetics.skin_rgb_infected(&v.traits, v.effective_infection());
+        assert!(!v.is_infected());
+        assert!(v.infect());
+        assert!(v.is_infected());
+        assert!(!v.has_fever());
+        assert!(!v.advance_infection(20_000));
+        assert!(v.has_fever());
+        assert!(!v.is_babbling());
+        assert!(!v.advance_infection(30_000));
+        assert!(v.is_babbling());
+        let sick_rgb = v.genetics.skin_rgb_infected(&v.traits, v.effective_infection());
+        assert_ne!(healthy_rgb, sick_rgb);
+        assert!(v.advance_infection(30_000));
+        assert_eq!(v.infection_progress, 1.0);
+        v.cure();
+        assert!(!v.is_infected());
+        assert_eq!(v.effective_infection(), 0.0);
     }
 }

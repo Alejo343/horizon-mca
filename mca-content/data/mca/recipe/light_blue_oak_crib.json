@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:light_blue_carpet",
+    "F": "minecraft:oak_fence",
+    "P": "minecraft:oak_planks"
+  },
+  "pattern": [
+    "F F",
+    "FCF",
+    "PPP"
+  ],
+  "result": {
+    "id": "mca:light_blue_oak_crib"
+  }
+}

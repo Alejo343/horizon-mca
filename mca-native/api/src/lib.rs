@@ -36,8 +36,9 @@ use mca_core::catalog::{McaCatalog, Rng64};
 use mca_core::chores::{
     Chore, StoredStack, VILLAGER_INVENTORY_SIZE, harvestable_crop, hunting_drops, inv_add_item,
     inv_best_weapon, inv_find_chore_tool, is_guard_enemy, is_huntable_animal, is_log_block,
-    prospect_ore_label, roll_fishing_catch,
+    is_zombie_biter, prospect_ore_label, roll_fishing_catch,
 };
+use mca_core::crib::{CribManager, baby_item_id, is_crib_block, parse_baby_item};
 use mca_core::family::{
     AGE_STAGE_TICKS, BabyRecord, FamilyTree, MoveState, PROCREATION_COOLDOWN_TICKS,
     PlayerFamilyData, TWIN_BABY_CHANCE,
@@ -56,8 +57,8 @@ use mca_core::village::{
     VillageResident, build_blueprint_summary, building_label_es, classify_building_filtered,
 };
 use mca_core::villager::{
-    AgeStage, Gender, Personality, RelationshipState, Trait, VillagerData, next_editor_profession,
-    normalize_profession,
+    AgeStage, Gender, Personality, RelationshipState, Trait, VillagerData,
+    ZOMBIE_BITE_INFECTION_CHANCE, ZOMBIE_CURE_TICKS, next_editor_profession, normalize_profession,
 };
 use mca_core::{
     CHANNEL_C2S, CHANNEL_S2C, ClientToServer, MOD_VERSION, McaCommand, PROTOCOL_VERSION,
@@ -176,6 +177,27 @@ pub static GRAVEYARD_MANAGER: AttachmentType<GraveyardManager> = AttachmentType 
     namespace: "mca",
     name: "graveyard_manager",
     default: GraveyardManager::default,
+    codec: Some(AttachmentCodec {
+        encode: |v| {
+            let json = serde_json::to_string(v).map_err(|_| AttachmentError::Encode)?;
+            Ok([("json".into(), Tag::String(json.as_str().into()))].into())
+        },
+        decode: |data: &Compound| match data.get(&"json".into()) {
+            Some(Tag::String(s)) => {
+                serde_json::from_str(&s.to_string_lossy()).map_err(|_| AttachmentError::Decode)
+            }
+            _ => Err(AttachmentError::Decode),
+        },
+    }),
+    copy_on_death: false,
+    sync: false,
+};
+
+/// Gestor global de cunas MCA y bebés durmiendo en ellas (`CribManager`, `Holder::Level`).
+pub static CRIB_MANAGER: AttachmentType<CribManager> = AttachmentType {
+    namespace: "mca",
+    name: "crib_manager",
+    default: CribManager::default,
     codec: Some(AttachmentCodec {
         encode: |v| {
             let json = serde_json::to_string(v).map_err(|_| AttachmentError::Encode)?;
@@ -314,6 +336,12 @@ struct McaMod {
     active_nav_targets: RwLock<HashMap<u32, NavTarget>>,
     /// Todos los aldeanos MCA actualmente cargados en el mundo (para sincronizar residentes de aldeas).
     loaded_villagers: RwLock<HashSet<u32>>,
+    /// Aldeanos zombi MCA cargados (para temporizador de curación y render zombificado).
+    loaded_zombies: RwLock<HashSet<u32>>,
+    /// Última vida registrada por aldeano vivo para detectar mordidas de zombi (`ZOMBIE_BITE_INFECTION_CHANCE`).
+    last_villager_hp: RwLock<HashMap<u32, f32>>,
+    /// Entidades en conversión aldeano <-> zombi para no enterrarlas en lápidas al reemplazarlas.
+    converting_entities: RwLock<HashSet<u32>>,
     /// Último estado de sueño sincronizado por aldeano (`1=north, 2=south, 3=west, 4=east`, `None`=despierto).
     sleeping_states: RwLock<HashMap<u32, Option<u8>>>,
     /// Cola diferida de criterios de logros oficiales MCA (`data/mca/advancement/*.json`) drenada en `tick()`.
@@ -335,10 +363,21 @@ fn is_mca_villager_kind(kind: &str) -> bool {
     )
 }
 
+fn is_mca_zombie_villager_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "mca:male_zombie_villager" | "mca:female_zombie_villager" | "minecraft:zombie_villager"
+    )
+}
+
+fn is_mca_villager_or_zombie_kind(kind: &str) -> bool {
+    is_mca_villager_kind(kind) || is_mca_zombie_villager_kind(kind)
+}
+
 fn infer_gender(kind: &str, seed: u64) -> Gender {
     match kind {
-        "mca:male_villager" => Gender::Male,
-        "mca:female_villager" => Gender::Female,
+        "mca:male_villager" | "mca:male_zombie_villager" => Gender::Male,
+        "mca:female_villager" | "mca:female_zombie_villager" => Gender::Female,
         _ => {
             if (seed & 1) == 0 {
                 Gender::Male
@@ -734,6 +773,18 @@ fn load_graveyard_manager(host: &mut dyn Host) -> GraveyardManager {
 
 fn save_graveyard_manager(host: &mut dyn Host, gm: GraveyardManager) {
     let _ = GRAVEYARD_MANAGER.set(host, Holder::Level, gm);
+}
+
+fn load_crib_manager(host: &mut dyn Host) -> CribManager {
+    CRIB_MANAGER
+        .get_existing(host, Holder::Level)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_crib_manager(host: &mut dyn Host, cm: CribManager) {
+    let _ = CRIB_MANAGER.set(host, Holder::Level, cm);
 }
 
 /// Construye el menú cofre de 3 filas de `Destiny` para Starling (Android).
@@ -1201,6 +1252,7 @@ impl McaMod {
         pos_mix: u64,
     ) -> Option<VillagerData> {
         let holder = Holder::Entity(entity_id);
+        let is_zombie_kind = is_mca_zombie_villager_kind(kind);
         let vanilla_prof = if kind == "minecraft:villager" {
             read_vanilla_profession(host, entity_id)
         } else {
@@ -1208,14 +1260,25 @@ impl McaMod {
         };
 
         if let Ok(Some(mut existing)) = VILLAGER_DATA.get_existing(host, holder) {
-            if let Some(ref prof) = vanilla_prof
-                && let Ok(cat) = self.catalog.read()
-                && existing.sync_profession(prof, &cat, self.next_seed(entity_id as u64))
-            {
+            if is_zombie_kind && !existing.is_zombie {
+                existing.is_zombie = true;
+                existing.infection_progress = 1.0;
                 let _ = VILLAGER_DATA.set(host, holder, existing.clone());
             }
-            self.sync_tracking_sets(entity_id, &existing);
-            self.sync_villager_into_village(host, entity_id, &existing, None);
+            if is_zombie_kind {
+                if let Ok(mut z) = self.loaded_zombies.write() {
+                    z.insert(entity_id);
+                }
+            } else {
+                if let Some(ref prof) = vanilla_prof
+                    && let Ok(cat) = self.catalog.read()
+                    && existing.sync_profession(prof, &cat, self.next_seed(entity_id as u64))
+                {
+                    let _ = VILLAGER_DATA.set(host, holder, existing.clone());
+                }
+                self.sync_tracking_sets(entity_id, &existing);
+                self.sync_villager_into_village(host, entity_id, &existing, None);
+            }
             return Some(existing);
         }
 
@@ -1227,15 +1290,30 @@ impl McaMod {
             .and_then(|r| host.entity_position(r))
             .map(|p| p[1])
             .unwrap_or(64.0);
-        let data = {
+        let mut data = {
             let cat = self.catalog.read().ok()?;
             VillagerData::generate_in_world(seed, gender, prof_str, &cat, None, pos_y)
         };
+        if is_zombie_kind {
+            data.is_zombie = true;
+            data.infection_progress = 1.0;
+        }
 
         if VILLAGER_DATA.set(host, holder, data.clone()).is_ok() {
-            apply_visible_name(host, entity_id, &data.name);
-            self.sync_tracking_sets(entity_id, &data);
-            self.sync_villager_into_village(host, entity_id, &data, None);
+            let visible_name = if is_zombie_kind {
+                format!("{} (Zombi)", data.name)
+            } else {
+                data.name.clone()
+            };
+            apply_visible_name(host, entity_id, &visible_name);
+            if is_zombie_kind {
+                if let Ok(mut z) = self.loaded_zombies.write() {
+                    z.insert(entity_id);
+                }
+            } else {
+                self.sync_tracking_sets(entity_id, &data);
+                self.sync_villager_into_village(host, entity_id, &data, None);
+            }
             Some(data)
         } else {
             None
@@ -1382,7 +1460,11 @@ impl McaMod {
 
     fn broadcast_villager_snapshot(&self, host: &mut dyn Host, entity_id: u32, data: &VillagerData) {
         let mut villager = data.clone();
-        villager.sleeping_facing = detect_sleeping_facing(host, entity_id);
+        villager.sleeping_facing = if villager.is_zombie {
+            None
+        } else {
+            detect_sleeping_facing(host, entity_id)
+        };
         let snap = ServerToClient::VillagerSnapshot {
             entity_id,
             villager,
@@ -1392,6 +1474,195 @@ impl McaMod {
                 let _ = host.net_send_to_player(p.uuid, CHANNEL_S2C, &bytes);
             }
         }
+    }
+
+    /// Convierte un aldeano vivo infectado en `mca:male_zombie_villager` / `mca:female_zombie_villager`
+    /// preservando toda su identidad, genética, ropa, inventario y recuerdos (`Infectable.java`).
+    fn convert_villager_to_zombie(
+        &self,
+        host: &mut dyn Host,
+        old_id: u32,
+        mut data: VillagerData,
+    ) -> Option<u32> {
+        let pos = host
+            .entity(old_id)
+            .and_then(|r| host.entity_position(r))?;
+        data.is_zombie = true;
+        data.infection_progress = 1.0;
+        data.cure_ticks = 0;
+        data.sleeping_facing = None;
+        data.move_state = MoveState::Move;
+        data.follow_player = None;
+        data.chore = Chore::None;
+        data.chore_owner = None;
+        data.is_guard = false;
+
+        let z_name = format!("{} (Zombi)", data.name);
+        let nbt: Compound = [
+            ("CustomName".into(), Tag::String(z_name.as_str().into())),
+            ("CustomNameVisible".into(), Tag::Byte(1)),
+        ]
+        .into();
+        let kind = data.gender.zombie_entity_kind();
+        let new_id = host.summon("minecraft:overworld", kind, pos, nbt)?;
+        let _ = VILLAGER_DATA.set(host, Holder::Entity(new_id), data.clone());
+        if let Ok(mut z) = self.loaded_zombies.write() {
+            z.insert(new_id);
+        }
+        if let Ok(mut mobs) = self.tracked_mobs.write() {
+            mobs.insert(new_id, kind.to_owned());
+        }
+        if let Ok(mut conv) = self.converting_entities.write() {
+            conv.insert(old_id);
+        }
+        let _ = host.kill_mob("minecraft:overworld", old_id);
+        self.broadcast_villager_snapshot(host, new_id, &data);
+
+        for p in host.server_players() {
+            if dist_sq(p.position, pos) <= 48.0 * 48.0 {
+                let _ = host.play_sound_to(
+                    p.uuid,
+                    "minecraft:entity.zombie_villager.converted",
+                    "hostile",
+                    Some(pos),
+                    1.0,
+                    1.0,
+                );
+                let _ = host.send_particles_to(
+                    p.uuid,
+                    &ParticleOptions::simple(ParticleType::Smoke),
+                    None,
+                    [pos[0], pos[1] + 1.0, pos[2]],
+                    [0.45, 0.7, 0.45],
+                    0.03,
+                    16,
+                    false,
+                );
+                host.tell(
+                    p.uuid,
+                    Text::literal(format!(
+                        "[MCA] ☣ ¡{} se ha transformado en aldeano zombi! Usa una Manzana Dorada para curarlo.",
+                        data.name
+                    )),
+                );
+            }
+        }
+        Some(new_id)
+    }
+
+    /// Convierte un aldeano zombi curado de vuelta a `minecraft:villager` vivo preservando su `VillagerData` completo.
+    fn cure_zombie_to_villager(
+        &self,
+        host: &mut dyn Host,
+        old_id: u32,
+        mut data: VillagerData,
+    ) -> Option<u32> {
+        let pos = host
+            .entity(old_id)
+            .and_then(|r| host.entity_position(r))?;
+        data.cure();
+        let vdata_nbt: Compound = [
+            ("profession".into(), Tag::String(data.profession.as_str().into())),
+            ("type".into(), Tag::String("minecraft:plains".into())),
+            ("level".into(), Tag::Int(1)),
+        ]
+        .into();
+        let nbt: Compound = [
+            ("CustomName".into(), Tag::String(data.name.as_str().into())),
+            ("CustomNameVisible".into(), Tag::Byte(1)),
+            ("VillagerData".into(), Tag::Compound(vdata_nbt)),
+        ]
+        .into();
+        let new_id = host.summon("minecraft:overworld", "minecraft:villager", pos, nbt)?;
+        let _ = VILLAGER_DATA.set(host, Holder::Entity(new_id), data.clone());
+        self.sync_tracking_sets(new_id, &data);
+        self.sync_villager_into_village(host, new_id, &data, None);
+        if let Ok(mut conv) = self.converting_entities.write() {
+            conv.insert(old_id);
+        }
+        let _ = host.kill_mob("minecraft:overworld", old_id);
+        self.broadcast_villager_snapshot(host, new_id, &data);
+
+        for p in host.server_players() {
+            if dist_sq(p.position, pos) <= 48.0 * 48.0 {
+                let _ = host.play_sound_to(
+                    p.uuid,
+                    "minecraft:entity.zombie_villager.converted",
+                    "neutral",
+                    Some(pos),
+                    1.0,
+                    1.0,
+                );
+                let _ = host.send_particles_to(
+                    p.uuid,
+                    &ParticleOptions::simple(ParticleType::Heart),
+                    None,
+                    [pos[0], pos[1] + 1.4, pos[2]],
+                    [0.5, 0.5, 0.5],
+                    0.05,
+                    14,
+                    false,
+                );
+                host.tell(
+                    p.uuid,
+                    Text::literal(format!(
+                        "[MCA] ♥ ¡{} ha sido curado y recuperó su vida normal!",
+                        data.name
+                    )),
+                );
+            }
+        }
+        Some(new_id)
+    }
+
+    /// Hace nacer un bebé (`BabyRecord`) como infante (`AgeStage::Toddler`) en `spawn_pos`, registrándolo en `FamilyTree`.
+    fn spawn_child_from_baby(
+        &self,
+        host: &mut dyn Host,
+        player_uuid: u128,
+        dimension: &str,
+        spawn_pos: [f64; 3],
+        baby: &BabyRecord,
+        is_sirben: bool,
+    ) -> Option<(u32, String)> {
+        let viewer = uuid_hex(player_uuid);
+        let seed = self.next_seed(baby.id ^ (player_uuid as u64));
+        let mut child_data = {
+            let cat = self.catalog.read().ok()?;
+            baby.into_child_villager(&viewer, &cat, seed)
+        };
+        if is_sirben && !child_data.traits.contains(&Trait::Sirben) {
+            child_data.traits.push(Trait::Sirben);
+        }
+
+        let vdata_nbt: Compound = [
+            ("profession".into(), Tag::String("minecraft:none".into())),
+            ("type".into(), Tag::String("minecraft:plains".into())),
+            ("level".into(), Tag::Int(1)),
+        ]
+        .into();
+        let nbt: Compound = [
+            ("CustomName".into(), Tag::String(child_data.name.as_str().into())),
+            ("CustomNameVisible".into(), Tag::Byte(1)),
+            ("VillagerData".into(), Tag::Compound(vdata_nbt)),
+        ]
+        .into();
+        let eid = host.summon(dimension, "minecraft:villager", spawn_pos, nbt)?;
+        let _ = VILLAGER_DATA.set(host, Holder::Entity(eid), child_data.clone());
+        self.sync_tracking_sets(eid, &child_data);
+        self.broadcast_villager_snapshot(host, eid, &child_data);
+        let child_uuid = villager_uuid_hex(host, eid);
+        let mut tree = load_family_tree(host);
+        tree.record_birth(
+            &FamilyTree::villager_node_id(&child_uuid),
+            &child_data.name,
+            child_data.gender,
+            child_data.father_id.as_deref(),
+            child_data.mother_id.as_deref(),
+        );
+        save_family_tree(host, tree);
+        self.emit_reaction_fx(host, player_uuid, spawn_pos, true, false, 15, true, false);
+        Some((eid, child_data.name))
     }
 
     fn handle_dialogue_step(
@@ -1431,7 +1702,7 @@ impl McaMod {
             day_time,
         };
 
-        let out = {
+        let mut out = {
             let Ok(cat) = self.catalog.read() else {
                 return;
             };
@@ -1440,6 +1711,11 @@ impl McaMod {
                 Some((qid, aid)) => select_dialogue_answer(&mut data, &ctx, &cat, qid, aid, seed),
             }
         };
+        if data.is_babbling() {
+            if let Some(ref sp) = out.speech {
+                out.speech = Some(data.babble_speech(sp));
+            }
+        }
 
         // Si el diálogo emitió un comando especial (`procreate`, `divorceConfirm`, `trade`), delegar!
         if let Some(ref cmd) = out.command
@@ -3479,12 +3755,16 @@ impl Hooks for McaMod {
         host: &mut dyn Host,
         event: &mut EntityJoinLevelEvent<'_>,
     ) -> Flow {
-        if is_mca_villager_kind(event.kind) {
+        if is_mca_villager_or_zombie_kind(event.kind) {
             let pos_mix = (event.pos[0].to_bits())
                 ^ (event.pos[1].to_bits().rotate_left(13))
                 ^ (event.pos[2].to_bits().rotate_left(29));
             let _ = self.ensure_villager_data(host, event.entity, event.kind, pos_mix);
-            release_villager_from_interaction(host, event.entity);
+            if is_mca_villager_kind(event.kind) {
+                release_villager_from_interaction(host, event.entity);
+            } else if let Ok(mut mobs) = self.tracked_mobs.write() {
+                mobs.insert(event.entity, event.kind.to_owned());
+            }
         } else if event.kind == "mca:grim_reaper" {
             if let Ok(mut reapers) = self.active_reapers.write() {
                 reapers.entry(event.entity).or_default();
@@ -3504,6 +3784,12 @@ impl Hooks for McaMod {
     ) {
         if let Ok(mut loaded) = self.loaded_villagers.write() {
             loaded.remove(&event.entity);
+        }
+        if let Ok(mut z) = self.loaded_zombies.write() {
+            z.remove(&event.entity);
+        }
+        if let Ok(mut hp) = self.last_villager_hp.write() {
+            hp.remove(&event.entity);
         }
         if let Ok(mut sleep) = self.sleeping_states.write() {
             sleep.remove(&event.entity);
@@ -3565,7 +3851,7 @@ impl Hooks for McaMod {
         host: &mut dyn Host,
         event: &mut PlayerStartTrackingEvent<'_>,
     ) {
-        if !is_mca_villager_kind(event.kind) {
+        if !is_mca_villager_or_zombie_kind(event.kind) {
             return;
         }
         let Some(mut data) =
@@ -3573,10 +3859,12 @@ impl Hooks for McaMod {
         else {
             return;
         };
-        let sleep_facing = detect_sleeping_facing(host, event.entity);
-        data.sleeping_facing = sleep_facing;
-        if let Ok(mut sleep) = self.sleeping_states.write() {
-            sleep.insert(event.entity, sleep_facing);
+        if !data.is_zombie {
+            let sleep_facing = detect_sleeping_facing(host, event.entity);
+            data.sleeping_facing = sleep_facing;
+            if let Ok(mut sleep) = self.sleeping_states.write() {
+                sleep.insert(event.entity, sleep_facing);
+            }
         }
         let snapshot = ServerToClient::VillagerSnapshot {
             entity_id: event.entity,
@@ -3592,7 +3880,7 @@ impl Hooks for McaMod {
         host: &mut dyn Host,
         event: &mut PlayerStopTrackingEvent<'_>,
     ) {
-        if !is_mca_villager_kind(event.kind) {
+        if !is_mca_villager_or_zombie_kind(event.kind) {
             return;
         }
         let msg = ServerToClient::VillagerUntrack {
@@ -3611,7 +3899,7 @@ impl Hooks for McaMod {
                 Flow::Continue
             };
         }
-        if !is_mca_villager_kind(event.mob.kind) {
+        if !is_mca_villager_or_zombie_kind(event.mob.kind) {
             return Flow::Continue;
         }
         let data = self
@@ -3638,6 +3926,17 @@ impl Hooks for McaMod {
                 event.player,
                 Text::literal(format!(
                     "[MCA] Lápida registrada en ({}, {}, {}). Los aldeanos fallecidos serán enterrados aquí.",
+                    event.pos[0], event.pos[1], event.pos[2]
+                )),
+            );
+        } else if is_crib_block(item_id) {
+            let mut cm = load_crib_manager(host);
+            cm.register_crib(event.pos, item_id.to_owned());
+            save_crib_manager(host, cm);
+            host.tell(
+                event.player,
+                Text::literal(format!(
+                    "[MCA] 🛏️ Cuna colocada en ({}, {}, {}). Haz clic derecho con un bebé para acostarlo aquí.",
                     event.pos[0], event.pos[1], event.pos[2]
                 )),
             );
@@ -3784,10 +4083,160 @@ impl Hooks for McaMod {
             return Flow::Cancel;
         }
 
+        // 3. Interacción con Cunas MCA (`mca:*_crib`): acostar bebé, comprobar crecimiento, recoger o hacer nacer
+        if is_crib_block(&clicked) {
+            let now = self.server_ticks.load(Ordering::Relaxed);
+            let mut cm = load_crib_manager(host);
+            cm.register_crib(event.pos, clicked.clone());
+
+            if let Some(slot) = cm.get(event.pos).cloned()
+                && let Some(baby) = slot.baby
+            {
+                if baby.is_ready(now) {
+                    let (_, taken_baby, is_sirben) = cm.take_baby(event.pos).unwrap();
+                    save_crib_manager(host, cm);
+                    let spawn_pos = [
+                        event.pos[0] as f64 + 0.5,
+                        event.pos[1] as f64 + 0.85,
+                        event.pos[2] as f64 + 0.5,
+                    ];
+                    if let Some((_, child_name)) = self.spawn_child_from_baby(
+                        host,
+                        player.uuid,
+                        &player.dimension,
+                        spawn_pos,
+                        &taken_baby,
+                        is_sirben,
+                    ) {
+                        host.tell(
+                            player.uuid,
+                            Text::literal(format!(
+                                "[MCA] ♥ ¡{child_name} ha crecido en su cuna y ya puede caminar!"
+                            )),
+                        );
+                    }
+                    return Flow::Cancel;
+                }
+
+                let pct = baby.progress_percent(now);
+                let bname = baby.name.as_deref().unwrap_or("Tu bebé").to_owned();
+                if held.is_empty() || held == "minecraft:air" {
+                    if let Some((_, taken_baby, is_sirben)) = cm.take_baby(event.pos) {
+                        save_crib_manager(host, cm);
+                        let item_to_give = baby_item_id(taken_baby.gender, is_sirben);
+                        let mut pf = load_player_family(host, player.uuid);
+                        pf.babies.push(taken_baby);
+                        save_player_family(host, player.uuid, pf);
+                        let _ = host.give_stack(player.uuid, ItemStack::new(item_to_give, 1));
+                        host.tell(
+                            player.uuid,
+                            Text::literal(format!(
+                                "[MCA] 🛏️ Recogiste a {bname} de la cuna ({pct}% de crecimiento)."
+                            )),
+                        );
+                    }
+                } else {
+                    save_crib_manager(host, cm);
+                    host.tell(
+                        player.uuid,
+                        Text::literal(format!(
+                            "[MCA] 🛏️ {bname} está durmiendo en la cuna ({pct}%). Haz clic derecho con la mano vacía para recogerlo, o usa /mca grow."
+                        )),
+                    );
+                }
+                return Flow::Cancel;
+            }
+
+            if let Some((gender, is_sirben)) = parse_baby_item(held) {
+                let viewer = uuid_hex(player.uuid);
+                let mut pf = load_player_family(host, player.uuid);
+                let idx = if is_sirben {
+                    None
+                } else {
+                    pf.babies.iter().position(|b| b.gender == gender)
+                };
+                let baby = if let Some(i) = idx {
+                    pf.babies.remove(i)
+                } else {
+                    let seed = self.next_seed(player.uuid as u64);
+                    let p_gen = pf.ensure_genetics(player.uuid as u64).clone();
+                    let p_traits = pf.traits.clone();
+                    let mut b = BabyRecord::conceive(
+                        seed,
+                        FamilyTree::player_node_id(&viewer),
+                        player.name.clone(),
+                        Some(&p_gen),
+                        &p_traits,
+                        FamilyTree::player_node_id(&viewer),
+                        player.name.clone(),
+                        &mca_core::villager::Genetics::default(),
+                        &[],
+                        now,
+                        seed,
+                    );
+                    b.gender = gender;
+                    b
+                };
+                let bname = baby.name.clone().unwrap_or_else(|| "Tu bebé".to_owned());
+                save_player_family(host, player.uuid, pf);
+                if cm.place_baby(event.pos, clicked, viewer, baby, is_sirben) {
+                    save_crib_manager(host, cm);
+                    if player.game_mode != 1 {
+                        let _ = host.take_items(held, 1);
+                    }
+                    let at = [
+                        event.pos[0] as f64 + 0.5,
+                        event.pos[1] as f64 + 0.8,
+                        event.pos[2] as f64 + 0.5,
+                    ];
+                    let _ = host.play_sound_to(
+                        player.uuid,
+                        "minecraft:block.wool.place",
+                        "blocks",
+                        Some(at),
+                        0.9,
+                        1.1,
+                    );
+                    let _ = host.send_particles_to(
+                        player.uuid,
+                        &ParticleOptions::simple(ParticleType::Heart),
+                        None,
+                        at,
+                        [0.3, 0.3, 0.3],
+                        0.02,
+                        6,
+                        false,
+                    );
+                    host.tell(
+                        player.uuid,
+                        Text::literal(format!(
+                            "[MCA] 🛏️ Acostaste a {bname} en la cuna. Crecerá seguro aquí (clic derecho con mano vacía para recogerlo)."
+                        )),
+                    );
+                }
+                return Flow::Cancel;
+            }
+
+            save_crib_manager(host, cm);
+            host.tell(
+                player.uuid,
+                Text::literal("[MCA] 🛏️ Cuna vacía. Haz clic derecho sosteniendo un bebé para acostarlo aquí."),
+            );
+            return Flow::Cancel;
+        }
+
         Flow::Continue
     }
 
     fn living_death(&self, host: &mut dyn Host, event: &mut LivingDeathEvent<'_>) -> Flow {
+        if self
+            .converting_entities
+            .write()
+            .ok()
+            .is_some_and(|mut s| s.remove(&event.entity))
+        {
+            return Flow::Continue;
+        }
         // 1. Muerte de aldeano MCA: enterrar en lápida más cercana + cargar alma si murió por Guadaña
         if is_mca_villager_kind(event.kind) {
             if let Ok(Some(data)) = VILLAGER_DATA.get_existing(host, Holder::Entity(event.entity)) {
@@ -4123,7 +4572,7 @@ impl Hooks for McaMod {
         host: &mut dyn Host,
         event: &mut InteractEntityEvent<'_>,
     ) -> Flow {
-        if !is_mca_villager_kind(event.kind) {
+        if !is_mca_villager_or_zombie_kind(event.kind) {
             return Flow::Continue;
         }
 
@@ -4134,10 +4583,114 @@ impl Hooks for McaMod {
             return Flow::Continue;
         };
 
-        let Some(data) = self.ensure_villager_data(host, entity_id, event.kind, player.uuid as u64)
+        let Some(mut data) =
+            self.ensure_villager_data(host, entity_id, event.kind, player.uuid as u64)
         else {
             return Flow::Continue;
         };
+
+        let raw_held = event.stack.map(|s| s.item.as_ref()).unwrap_or("");
+        if matches!(
+            raw_held,
+            "minecraft:golden_apple" | "minecraft:enchanted_golden_apple"
+        ) && (data.is_zombie || data.is_infected())
+        {
+            let vpos = host
+                .entity(entity_id)
+                .and_then(|r| host.entity_position(r))
+                .unwrap_or(player.position);
+            if let Ok(mut map) = self.last_interacted.write() {
+                map.insert(player.uuid, entity_id);
+            }
+            if data.is_zombie {
+                if data.cure_ticks > 0 {
+                    let secs = (data.cure_ticks / 20).max(1);
+                    host.tell(
+                        player.uuid,
+                        Text::literal(format!(
+                            "[MCA] ✨ {} ya está en proceso de curación (~{secs}s restantes)...",
+                            data.name
+                        )),
+                    );
+                } else {
+                    data.cure_ticks = if raw_held == "minecraft:enchanted_golden_apple" {
+                        60
+                    } else {
+                        ZOMBIE_CURE_TICKS
+                    };
+                    let _ = VILLAGER_DATA.set(host, Holder::Entity(entity_id), data.clone());
+                    self.broadcast_villager_snapshot(host, entity_id, &data);
+                    if player.game_mode != 1 {
+                        let _ = host.take_items(raw_held, 1);
+                    }
+                    let _ = host.play_sound_to(
+                        player.uuid,
+                        "minecraft:entity.zombie_villager.cure",
+                        "neutral",
+                        Some(vpos),
+                        1.0,
+                        1.0,
+                    );
+                    let _ = host.send_particles_to(
+                        player.uuid,
+                        &ParticleOptions::simple(ParticleType::HappyVillager),
+                        None,
+                        [vpos[0], vpos[1] + 1.2, vpos[2]],
+                        [0.45, 0.6, 0.45],
+                        0.05,
+                        12,
+                        false,
+                    );
+                    host.tell(
+                        player.uuid,
+                        Text::literal(format!(
+                            "[MCA] ✨ ¡{} está empezando a curarse! Espera unos segundos...",
+                            data.name
+                        )),
+                    );
+                }
+            } else {
+                let viewer = uuid_hex(player.uuid);
+                data.cure();
+                data.adjust_hearts(&viewer, 10);
+                let _ = VILLAGER_DATA.set(host, Holder::Entity(entity_id), data.clone());
+                self.broadcast_villager_snapshot(host, entity_id, &data);
+                if player.game_mode != 1 {
+                    let _ = host.take_items(raw_held, 1);
+                }
+                let _ = host.play_sound_to(
+                    player.uuid,
+                    "minecraft:entity.zombie_villager.cure",
+                    "neutral",
+                    Some(vpos),
+                    0.9,
+                    1.15,
+                );
+                self.emit_reaction_fx(host, player.uuid, vpos, true, false, 10, false, false);
+                host.tell(
+                    player.uuid,
+                    Text::literal(format!(
+                        "[MCA] ✨ ¡Has curado la infección de {} con una Manzana Dorada! (+10♥)",
+                        data.name
+                    )),
+                );
+            }
+            return Flow::Cancel;
+        }
+
+        if data.is_zombie {
+            if let Ok(mut map) = self.last_interacted.write() {
+                map.insert(player.uuid, entity_id);
+            }
+            host.tell(
+                player.uuid,
+                Text::literal(format!(
+                    "[MCA] ☣ {} está zombificado. Haz clic derecho con una Manzana Dorada para curarlo.",
+                    data.name
+                )),
+            );
+            return Flow::Cancel;
+        }
 
         let trade_armed_hit = self
             .trade_armed
@@ -5212,6 +5765,230 @@ impl Hooks for McaMod {
             }
         }
 
+        // 3c. Infección progresiva (`Infectable.java`), contagio por mordida zombi y curación de aldeanos zombi (cada 20 ticks)
+        if now % 20 == 0 {
+            let loaded: Vec<u32> = self
+                .loaded_villagers
+                .read()
+                .ok()
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
+            let biters: Vec<[f64; 3]> = self
+                .tracked_mobs
+                .read()
+                .ok()
+                .map(|m| {
+                    m.iter()
+                        .filter(|(_, k)| is_zombie_biter(k))
+                        .filter_map(|(&mid, _)| {
+                            host.entity(mid).and_then(|r| host.entity_position(r))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for eid in loaded {
+                let holder = Holder::Entity(eid);
+                let Some(e_ref) = host.entity(eid) else {
+                    continue;
+                };
+                let Some(vpos) = host.entity_position(e_ref) else {
+                    continue;
+                };
+                let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, holder) else {
+                    continue;
+                };
+                if data.is_zombie {
+                    continue;
+                }
+
+                if let Some(cur_hp) = read_entity_health_opt(host, eid) {
+                    let prev_hp = self
+                        .last_villager_hp
+                        .write()
+                        .ok()
+                        .and_then(|mut m| m.insert(eid, cur_hp));
+                    if let Some(prev) = prev_hp
+                        && prev - cur_hp >= 1.0
+                        && !data.is_infected()
+                        && biters.iter().any(|&bpos| dist_sq(bpos, vpos) <= 10.24)
+                    {
+                        let mut rng = Rng64::new(self.next_seed(now ^ (eid as u64)));
+                        if rng.chance(ZOMBIE_BITE_INFECTION_CHANCE) && data.infect() {
+                            let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                            self.broadcast_villager_snapshot(host, eid, &data);
+                            for p in host.server_players() {
+                                if dist_sq(p.position, vpos) <= 32.0 * 32.0 {
+                                    host.tell(
+                                        p.uuid,
+                                        Text::literal(format!(
+                                            "[MCA] ☣ ¡{} fue mordido por un zombi y contrajo la infección! Dale una Manzana Dorada para curarlo.",
+                                            data.name
+                                        )),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if data.is_infected() {
+                    let converted = data.advance_infection(20);
+                    if converted {
+                        let _ = self.convert_villager_to_zombie(host, eid, data);
+                    } else {
+                        let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                        if now % 200 == 0 {
+                            self.broadcast_villager_snapshot(host, eid, &data);
+                            if data.has_fever() {
+                                for p in host.server_players() {
+                                    if dist_sq(p.position, vpos) <= 24.0 * 24.0 {
+                                        let _ = host.play_sound_to(
+                                            p.uuid,
+                                            "minecraft:entity.zombie_villager.ambient",
+                                            "neutral",
+                                            Some(vpos),
+                                            0.55,
+                                            1.1,
+                                        );
+                                        let _ = host.send_particles_to(
+                                            p.uuid,
+                                            &ParticleOptions::simple(ParticleType::Smoke),
+                                            None,
+                                            [vpos[0], vpos[1] + 1.5, vpos[2]],
+                                            [0.25, 0.25, 0.25],
+                                            0.01,
+                                            4,
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let zombies: Vec<u32> = self
+                .loaded_zombies
+                .read()
+                .ok()
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
+            for zid in zombies {
+                let holder = Holder::Entity(zid);
+                let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, holder) else {
+                    continue;
+                };
+                if data.cure_ticks == 0 {
+                    continue;
+                }
+                data.cure_ticks = data.cure_ticks.saturating_sub(20);
+                if data.cure_ticks == 0 {
+                    let _ = self.cure_zombie_to_villager(host, zid, data);
+                } else {
+                    let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                    if let Some(zpos) = host.entity(zid).and_then(|r| host.entity_position(r)) {
+                        for p in host.server_players() {
+                            if dist_sq(p.position, zpos) <= 32.0 * 32.0 {
+                                let _ = host.send_particles_to(
+                                    p.uuid,
+                                    &ParticleOptions::simple(ParticleType::HappyVillager),
+                                    None,
+                                    [zpos[0], zpos[1] + 1.2, zpos[2]],
+                                    [0.35, 0.5, 0.35],
+                                    0.02,
+                                    5,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3d. Cunas MCA (`CribManager`): recuperar bebé si se rompe la cuna, avisar cuando esté listo y partículas
+        if now % 40 == 0 {
+            let mut cm = load_crib_manager(host);
+            if !cm.cribs.is_empty() {
+                let mut changed = false;
+                let all_positions: Vec<[i32; 3]> = cm.cribs.values().map(|s| s.pos).collect();
+                for pos in all_positions {
+                    let blk = host.block(pos);
+                    if !blk.is_empty() && !is_crib_block(&blk) {
+                        if let Some((owner_hex, baby, is_sirben)) = cm.remove_crib(pos) {
+                            let target_pu = owner_hex
+                                .as_deref()
+                                .and_then(|h| u128::from_str_radix(h, 16).ok())
+                                .or_else(|| host.server_players().first().map(|p| p.uuid));
+                            if let Some(pu) = target_pu {
+                                let item_id = baby_item_id(baby.gender, is_sirben);
+                                let bname = baby.name.clone().unwrap_or_else(|| "Tu bebé".to_owned());
+                                let mut pf = load_player_family(host, pu);
+                                pf.babies.push(baby);
+                                save_player_family(host, pu, pf);
+                                let _ = host.give_stack(pu, ItemStack::new(item_id, 1));
+                                host.tell(
+                                    pu,
+                                    Text::literal(format!(
+                                        "[MCA] 🛏️ La cuna fue retirada: {bname} volvió a salvo a tu inventario."
+                                    )),
+                                );
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                let newly_ready = cm.poll_newly_ready(now);
+                if !newly_ready.is_empty() {
+                    changed = true;
+                    for (pos, owner_hex, bname) in newly_ready {
+                        let msg = format!(
+                            "[MCA] ✨ ¡{bname} ya está listo para crecer! Haz clic derecho en su cuna ({}, {}, {}).",
+                            pos[0], pos[1], pos[2]
+                        );
+                        if let Some(pu) = owner_hex
+                            .as_deref()
+                            .and_then(|h| u128::from_str_radix(h, 16).ok())
+                        {
+                            host.tell(pu, Text::literal(msg));
+                        } else {
+                            for p in host.server_players() {
+                                host.tell(p.uuid, Text::literal(msg.clone()));
+                            }
+                        }
+                    }
+                }
+                let occupied = cm.occupied_positions(now);
+                if changed {
+                    save_crib_manager(host, cm);
+                }
+                for (pos, is_ready) in occupied {
+                    let at = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.85, pos[2] as f64 + 0.5];
+                    let pt = if is_ready {
+                        ParticleType::Heart
+                    } else {
+                        ParticleType::HappyVillager
+                    };
+                    for p in host.server_players() {
+                        if dist_sq(p.position, at) <= 24.0 * 24.0 {
+                            let _ = host.send_particles_to(
+                                p.uuid,
+                                &ParticleOptions::simple(pt),
+                                None,
+                                at,
+                                [0.25, 0.25, 0.25],
+                                0.02,
+                                if is_ready { 4 } else { 2 },
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         // 4. IA de Guardias cada 10 ticks (0.5s): defiende contra mobs hostiles a ≤ 32 bloques (`GuardEnemiesSensor`)
         if now % 10 == 0 {
             let guards: Vec<u32> = self
@@ -6079,6 +6856,8 @@ impl Hooks for McaMod {
             .push(NativeCommand::new("mca chore <task:word>"));
         event.commands.push(NativeCommand::new("mca guard"));
         event.commands.push(NativeCommand::new("mca inv"));
+        event.commands.push(NativeCommand::new("mca infect"));
+        event.commands.push(NativeCommand::new("mca cure"));
         event.commands.push(NativeCommand::new("mca village"));
         event
             .commands
@@ -6170,8 +6949,15 @@ impl Hooks for McaMod {
                         Gender::Female
                     }
                 });
-                let prof = profession.unwrap_or_else(|| "minecraft:none".to_owned());
-                let data = {
+                let spawn_zombie = profession
+                    .as_deref()
+                    .is_some_and(|p| p.ends_with("zombie"));
+                let prof = if spawn_zombie {
+                    "minecraft:none".to_owned()
+                } else {
+                    profession.unwrap_or_else(|| "minecraft:none".to_owned())
+                };
+                let mut data = {
                     let Ok(cat) = self.catalog.read() else {
                         return Flow::Cancel;
                     };
@@ -6184,6 +6970,41 @@ impl Hooks for McaMod {
                         event.player.position[1],
                     )
                 };
+                let pos = [
+                    event.player.position[0] + 1.5,
+                    event.player.position[1],
+                    event.player.position[2],
+                ];
+                if spawn_zombie {
+                    data.is_zombie = true;
+                    data.infection_progress = 1.0;
+                    let z_name = format!("{} (Zombi)", data.name);
+                    let nbt: Compound = [
+                        ("CustomName".into(), Tag::String(z_name.as_str().into())),
+                        ("CustomNameVisible".into(), Tag::Byte(1)),
+                    ]
+                    .into();
+                    let kind = data.gender.zombie_entity_kind();
+                    if let Some(entity_id) = host.summon(&event.player.dimension, kind, pos, nbt) {
+                        let _ = VILLAGER_DATA.set(host, Holder::Entity(entity_id), data.clone());
+                        if let Ok(mut z) = self.loaded_zombies.write() {
+                            z.insert(entity_id);
+                        }
+                        if let Ok(mut map) = self.last_interacted.write() {
+                            map.insert(player_id, entity_id);
+                        }
+                        self.broadcast_villager_snapshot(host, entity_id, &data);
+                        host.tell(
+                            player_id,
+                            Text::literal(format!(
+                                "[MCA] ☣ Aldeano Zombi generado (id #{entity_id}): {} ({}). Dale una Manzana Dorada o usa /mca cure.",
+                                data.name,
+                                data.gender.label_es()
+                            )),
+                        );
+                    }
+                    return Flow::Cancel;
+                }
 
                 let vdata_nbt: Compound = [
                     ("profession".into(), Tag::String(data.profession.as_str().into())),
@@ -6198,11 +7019,6 @@ impl Hooks for McaMod {
                 ]
                 .into();
 
-                let pos = [
-                    event.player.position[0] + 1.5,
-                    event.player.position[1],
-                    event.player.position[2],
-                ];
                 match host.summon(&event.player.dimension, "minecraft:villager", pos, nbt) {
                     Some(entity_id) => {
                         let _ = VILLAGER_DATA.set(host, Holder::Entity(entity_id), data.clone());
@@ -6338,6 +7154,26 @@ impl Hooks for McaMod {
                         player_id,
                         Text::literal(format!(
                             "[MCA] ¡{bname} ya está listo para nacer! Haz clic derecho con el ítem de bebé."
+                        )),
+                    );
+                    return Flow::Cancel;
+                }
+                let mut cm = load_crib_manager(host);
+                let mut crib_grown = 0usize;
+                for slot in cm.cribs.values_mut() {
+                    if let Some(ref mut b) = slot.baby
+                        && b.grow_ticks > 0
+                    {
+                        b.grow_ticks = 0;
+                        crib_grown += 1;
+                    }
+                }
+                if crib_grown > 0 {
+                    save_crib_manager(host, cm);
+                    host.tell(
+                        player_id,
+                        Text::literal(format!(
+                            "[MCA] 🛏️ ¡{crib_grown} bebé(s) en cuna ya están listos! Haz clic derecho en su cuna para que nazcan."
                         )),
                     );
                     return Flow::Cancel;
@@ -6739,11 +7575,96 @@ impl Hooks for McaMod {
                     );
                 }
             }
+            McaCommand::Infect => {
+                let Some(eid) = self
+                    .last_interacted
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&player_id).copied())
+                else {
+                    host.tell(
+                        player_id,
+                        Text::literal("[MCA] Primero haz clic derecho en un aldeano o usa /mca spawn."),
+                    );
+                    return Flow::Cancel;
+                };
+                let holder = Holder::Entity(eid);
+                let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, holder) else {
+                    host.tell(
+                        player_id,
+                        Text::literal("[MCA] El último aldeano ya no está cargado."),
+                    );
+                    return Flow::Cancel;
+                };
+                if data.is_zombie {
+                    host.tell(
+                        player_id,
+                        Text::literal(format!("[MCA] {} ya es un aldeano zombi.", data.name)),
+                    );
+                } else if data.infection_progress < 0.25 {
+                    data.infection_progress = 0.25;
+                    let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                    self.broadcast_villager_snapshot(host, eid, &data);
+                    host.tell(
+                        player_id,
+                        Text::literal(format!(
+                            "[MCA] ☣ {} ahora tiene infección al 25% (fiebre). Vuelve a usar /mca infect para avanzar o dale una Manzana Dorada.",
+                            data.name
+                        )),
+                    );
+                } else if data.infection_progress < 0.70 {
+                    data.infection_progress = 0.70;
+                    let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                    self.broadcast_villager_snapshot(host, eid, &data);
+                    host.tell(
+                        player_id,
+                        Text::literal(format!(
+                            "[MCA] ☣ {} ahora tiene infección al 70% (balbuceo y piel verdosa). Usa /mca infect una vez más para zombificarlo.",
+                            data.name
+                        )),
+                    );
+                } else {
+                    let _ = self.convert_villager_to_zombie(host, eid, data);
+                }
+            }
+            McaCommand::Cure => {
+                let Some(eid) = self
+                    .last_interacted
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&player_id).copied())
+                else {
+                    host.tell(
+                        player_id,
+                        Text::literal("[MCA] Primero haz clic derecho en un aldeano o aldeano zombi."),
+                    );
+                    return Flow::Cancel;
+                };
+                let holder = Holder::Entity(eid);
+                let Ok(Some(mut data)) = VILLAGER_DATA.get_existing(host, holder) else {
+                    host.tell(
+                        player_id,
+                        Text::literal("[MCA] El último aldeano ya no está cargado."),
+                    );
+                    return Flow::Cancel;
+                };
+                if data.is_zombie {
+                    let _ = self.cure_zombie_to_villager(host, eid, data);
+                } else {
+                    data.cure();
+                    let _ = VILLAGER_DATA.set(host, holder, data.clone());
+                    self.broadcast_villager_snapshot(host, eid, &data);
+                    host.tell(
+                        player_id,
+                        Text::literal(format!("[MCA] ✨ {} ha sido curado por completo.", data.name)),
+                    );
+                }
+            }
             McaCommand::Help => {
                 host.tell(
                     player_id,
                     Text::literal(
-                        "[MCA] Comandos: /mca destiny | /mca graves | /mca reaper | /mca village [scan|clear|rename|tax|collect] | /mca family | /mca spawn | /mca inv | /mca chore <tarea> | /mca guard",
+                        "[MCA] Comandos: /mca destiny | /mca graves | /mca reaper | /mca village [scan|clear|rename|tax|collect] | /mca family | /mca spawn [male|female] [prof|zombie] | /mca infect | /mca cure | /mca grow",
                     ),
                 );
             }

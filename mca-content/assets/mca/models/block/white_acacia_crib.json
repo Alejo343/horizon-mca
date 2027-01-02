@@ -1,0 +1,7 @@
+{
+  "parent": "mca:block/crib_base",
+  "textures": {
+    "frame": "minecraft:block/acacia_planks",
+    "bed": "minecraft:block/white_wool"
+  }
+}

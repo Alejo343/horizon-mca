@@ -194,7 +194,13 @@ fn sleep_transform(facing: u8) -> ([f32; 2], f32) {
     }
 }
 
-fn pose_humanoid(part: &mut ModelPart, mob: &NativeMobRender<'_>, head_scale: f32, sleeping: bool) {
+fn pose_humanoid(
+    part: &mut ModelPart,
+    mob: &NativeMobRender<'_>,
+    head_scale: f32,
+    sleeping: bool,
+    zombie: bool,
+) {
     part.reset_all_poses();
     let head_y = if sleeping { 0.0 } else { mob.head_yaw.to_radians() };
     let head_x = if sleeping { 0.0 } else { mob.pitch.to_radians() };
@@ -221,12 +227,24 @@ fn pose_humanoid(part: &mut ModelPart, mob: &NativeMobRender<'_>, head_scale: f3
         l_leg.x_rot = -swing;
     }
     if let Some(r_arm) = part.get_child_mut("right_arm") {
-        r_arm.x_rot = -swing * 0.5 + idle_x;
-        r_arm.z_rot = idle_z;
+        if zombie {
+            r_arm.x_rot = -std::f32::consts::FRAC_PI_2 + idle_x - swing * 0.12;
+            r_arm.y_rot = -0.08;
+            r_arm.z_rot = idle_z;
+        } else {
+            r_arm.x_rot = -swing * 0.5 + idle_x;
+            r_arm.z_rot = idle_z;
+        }
     }
     if let Some(l_arm) = part.get_child_mut("left_arm") {
-        l_arm.x_rot = swing * 0.5 - idle_x;
-        l_arm.z_rot = -idle_z;
+        if zombie {
+            l_arm.x_rot = -std::f32::consts::FRAC_PI_2 - idle_x + swing * 0.12;
+            l_arm.y_rot = 0.08;
+            l_arm.z_rot = -idle_z;
+        } else {
+            l_arm.x_rot = swing * 0.5 - idle_x;
+            l_arm.z_rot = -idle_z;
+        }
     }
 }
 
@@ -286,8 +304,20 @@ pub fn render_villager(
     let head_s = stage.head_scale();
 
     let skin_sprite = data.skin_sprite();
-    let skin_tint = apply_hurt_tint(data.genetics.skin_rgb(&data.traits), mob.hurt_time);
-    let white_tint = apply_hurt_tint(0xFF_FFFF, mob.hurt_time);
+    let infection = data.effective_infection();
+    let is_zombie = data.is_zombie;
+    let skin_tint = apply_hurt_tint(
+        data.genetics.skin_rgb_infected(&data.traits, infection),
+        mob.hurt_time,
+    );
+    let white_tint = apply_hurt_tint(
+        if is_zombie { 0xC8_D6BA } else { 0xFF_FFFF },
+        mob.hurt_time,
+    );
+    let clothing_tint = apply_hurt_tint(
+        if is_zombie { 0xB8_C8AA } else { 0xFF_FFFF },
+        mob.hurt_time,
+    );
     let base_hair = if data.traits.contains(&Trait::Rainbow) {
         rainbow_rgb(mob.age, (mob.id as f32) * 0.13)
     } else {
@@ -295,17 +325,17 @@ pub fn render_villager(
     };
     let hair_tint = apply_hurt_tint(base_hair, mob.hurt_time);
 
-    let is_sleeping = data.sleeping_facing.is_some();
+    let is_sleeping = !is_zombie && data.sleeping_facing.is_some();
 
     let mut skin_part = if slim {
         tpl.slim_skin.clone()
     } else {
         tpl.wide_skin.clone()
     };
-    pose_humanoid(&mut skin_part, mob, head_s, is_sleeping);
+    pose_humanoid(&mut skin_part, mob, head_s, is_sleeping, is_zombie);
 
     draw.push();
-    if let Some(facing) = data.sleeping_facing {
+    if !is_zombie && let Some(facing) = data.sleeping_facing {
         let (step, yaw_y) = sleep_transform(facing);
         let head_offset = (1.62 * sy - 0.1).max(0.4);
         draw.rotate_about([0.0, 1.0, 0.0], mob.body_yaw, [0.0, 0.0, 0.0]);
@@ -317,6 +347,10 @@ pub fn render_villager(
             .clamp(0.0, 1.0)
             .sqrt();
         draw.rotate_about([0.0, 0.0, 1.0], f * 90.0, [0.0, 0.0, 0.0]);
+    } else if data.cure_ticks > 0 {
+        // Temblor característico al curar un aldeano zombi (`ZombieVillagerEntityMCARenderer.isShaking`).
+        let shake = (mob.age * 3.25).cos() * 4.5;
+        draw.rotate_about([0.0, 1.0, 0.0], shake, [0.0, 0.0, 0.0]);
     }
     // Escala genética anclada a los pies (y = 0) y conversión al sistema de coordenadas de ModelPart.
     draw.scale([sx, sy, sx]);
@@ -337,13 +371,17 @@ pub fn render_villager(
     pose_head_only(&mut face_part, mob, head_s, is_sleeping);
     let _ = host.draw_model_part(draw, &face_part, &face_sclera, white_tint);
     if let Some(face_iris) = data.face_iris_sprite(blinking) {
-        let rainbow_eyes = data.traits.contains(&Trait::RainbowEyes);
-        let right_rgb = if rainbow_eyes {
+        let rainbow_eyes = !is_zombie && data.traits.contains(&Trait::RainbowEyes);
+        let right_rgb = if is_zombie {
+            0x9A_2424
+        } else if rainbow_eyes {
             rainbow_rgb(mob.age, 0.0)
         } else {
             data.genetics.eye_rgb(false, &data.traits)
         };
-        let left_rgb = if rainbow_eyes {
+        let left_rgb = if is_zombie {
+            0x9A_2424
+        } else if rainbow_eyes {
             rainbow_rgb(mob.age, 0.5)
         } else {
             data.genetics.eye_rgb(true, &data.traits)
@@ -378,8 +416,8 @@ pub fn render_villager(
     } else {
         tpl.wide_clothing.clone()
     };
-    pose_humanoid(&mut clothing_part, mob, head_s, is_sleeping);
-    let _ = host.draw_model_part(draw, &clothing_part, &clothing_sprite, white_tint);
+    pose_humanoid(&mut clothing_part, mob, head_s, is_sleeping, is_zombie);
+    let _ = host.draw_model_part(draw, &clothing_part, &clothing_sprite, clothing_tint);
 
     // 4. Capas de cabello sobre el modelo humanoide completo (cabeza, hat, nuca y pelo largo en espalda).
     let hair_sprites = data.hair_sprites();
@@ -389,7 +427,7 @@ pub fn render_villager(
         } else {
             tpl.wide_hair.clone()
         };
-        pose_humanoid(&mut hair_part, mob, head_s, is_sleeping);
+        pose_humanoid(&mut hair_part, mob, head_s, is_sleeping, is_zombie);
         for sprite in &hair_sprites {
             let _ = host.draw_model_part(draw, &hair_part, sprite, hair_tint);
         }
@@ -408,7 +446,7 @@ pub fn submit_grim_reaper(
 ) -> bool {
     let tpl = templates();
     let mut part = tpl.wide_clothing.clone();
-    pose_humanoid(&mut part, mob, 1.0, false);
+    pose_humanoid(&mut part, mob, 1.0, false, false);
     // Brazos alzados en actitud espectral
     if let Some(arm) = part.get_child_mut("left_arm") {
         arm.x_rot -= 0.75;

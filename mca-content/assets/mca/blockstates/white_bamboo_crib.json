@@ -1,0 +1,19 @@
+{
+  "variants": {
+    "facing=north": {
+      "model": "mca:block/white_bamboo_crib"
+    },
+    "facing=east": {
+      "y": 90,
+      "model": "mca:block/white_bamboo_crib"
+    },
+    "facing=south": {
+      "y": 180,
+      "model": "mca:block/white_bamboo_crib"
+    },
+    "facing=west": {
+      "y": 270,
+      "model": "mca:block/white_bamboo_crib"
+    }
+  }
+}

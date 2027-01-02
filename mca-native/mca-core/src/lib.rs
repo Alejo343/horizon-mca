@@ -6,6 +6,7 @@
 pub mod books;
 pub mod catalog;
 pub mod chores;
+pub mod crib;
 pub mod eye_genetics;
 pub mod family;
 pub mod graveyard;
@@ -291,6 +292,8 @@ pub enum McaCommand {
     Destiny,
     Graves,
     SummonReaper,
+    Infect,
+    Cure,
     Help,
 }
 
@@ -378,6 +381,8 @@ pub fn parse_command(raw: &str) -> Option<McaCommand> {
             Some(McaCommand::Graves)
         }
         Some("reaper") | Some("summon-reaper") | Some("parca") => Some(McaCommand::SummonReaper),
+        Some("infect") | Some("infectar") => Some(McaCommand::Infect),
+        Some("cure") | Some("curar") => Some(McaCommand::Cure),
         Some("help") | None => Some(McaCommand::Help),
         Some(_) => Some(McaCommand::Help),
     }

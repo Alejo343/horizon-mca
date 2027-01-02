@@ -1,0 +1,22 @@
+{
+  "template": "minecraft:carved_pumpkin",
+  "properties": {
+    "hardness": 1.5,
+    "explosion_resistance": 2.0,
+    "sounds": "minecraft:wood",
+    "occludes": false
+  },
+  "shapes": {
+    "default": [
+      [
+        0.0625,
+        0.0,
+        0.0625,
+        0.9375,
+        0.875,
+        0.9375
+      ]
+    ]
+  },
+  "item": true
+}

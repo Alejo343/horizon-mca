@@ -1209,5 +1209,21 @@
   "blueprint.mainRoomAutomatic": "The game will choose the Main Room automatically.",
   "gui.blueprint.roomInheritance.disable": "Stop All Inheritance",
   "gui.blueprint.roomInheritance.disable.tooltip": "Rooms in this building will stop sharing POI blocks to the Main Room.",
-  "itemGroup.mca.main": "Minecraft Comes Alive"
+  "itemGroup.mca.main": "Minecraft Comes Alive",
+  "block.mca.white_oak_crib": "White Oak Crib",
+  "block.mca.red_oak_crib": "Red Oak Crib",
+  "block.mca.blue_oak_crib": "Blue Oak Crib",
+  "block.mca.pink_oak_crib": "Pink Oak Crib",
+  "block.mca.light_blue_oak_crib": "Light Blue Oak Crib",
+  "block.mca.yellow_oak_crib": "Yellow Oak Crib",
+  "block.mca.white_spruce_crib": "White Spruce Crib",
+  "block.mca.white_birch_crib": "White Birch Crib",
+  "block.mca.white_dark_oak_crib": "White Dark Oak Crib",
+  "block.mca.white_cherry_crib": "White Cherry Crib",
+  "block.mca.white_acacia_crib": "White Acacia Crib",
+  "block.mca.white_jungle_crib": "White Jungle Crib",
+  "block.mca.white_bamboo_crib": "White Bamboo Crib",
+  "block.mca.white_mangrove_crib": "White Mangrove Crib",
+  "block.mca.white_crimson_crib": "White Crimson Crib",
+  "block.mca.white_warped_crib": "White Warped Crib"
 }

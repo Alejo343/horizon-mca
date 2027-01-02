@@ -1055,5 +1055,21 @@
   "gui.mca.trait_shaders": "Shaders de rasgos: %s",
   "gui.mca.trait_shaders.on": "Activados",
   "gui.mca.trait_shaders.off": "Desactivados",
-  "itemGroup.mca.main": "Minecraft Comes Alive"
+  "itemGroup.mca.main": "Minecraft Comes Alive",
+  "block.mca.white_oak_crib": "Cuna blanca de roble",
+  "block.mca.red_oak_crib": "Cuna roja de roble",
+  "block.mca.blue_oak_crib": "Cuna azul de roble",
+  "block.mca.pink_oak_crib": "Cuna rosa de roble",
+  "block.mca.light_blue_oak_crib": "Cuna azul claro de roble",
+  "block.mca.yellow_oak_crib": "Cuna amarilla de roble",
+  "block.mca.white_spruce_crib": "Cuna blanca de abeto",
+  "block.mca.white_birch_crib": "Cuna blanca de abedul",
+  "block.mca.white_dark_oak_crib": "Cuna blanca de roble oscuro",
+  "block.mca.white_cherry_crib": "Cuna blanca de cerezo",
+  "block.mca.white_acacia_crib": "Cuna blanca de acacia",
+  "block.mca.white_jungle_crib": "Cuna blanca de madera de jungla",
+  "block.mca.white_bamboo_crib": "Cuna blanca de bambú",
+  "block.mca.white_mangrove_crib": "Cuna blanca de madera de manglar",
+  "block.mca.white_crimson_crib": "Cuna blanca de madera carmesí",
+  "block.mca.white_warped_crib": "Cuna blanca de madera distorsionada"
 }

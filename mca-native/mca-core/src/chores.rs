@@ -236,6 +236,8 @@ pub fn is_guard_enemy(kind: &str) -> bool {
             | "minecraft:husk"
             | "minecraft:drowned"
             | "minecraft:zombie_villager"
+            | "mca:male_zombie_villager"
+            | "mca:female_zombie_villager"
             | "minecraft:skeleton"
             | "minecraft:stray"
             | "minecraft:bogged"
@@ -250,6 +252,19 @@ pub fn is_guard_enemy(kind: &str) -> bool {
             | "minecraft:phantom"
             | "minecraft:silverfish"
             | "minecraft:endermite"
+    )
+}
+
+/// Mobs zombi capaces de transmitir infección por mordida (`MixinZombie.java`).
+pub fn is_zombie_biter(kind: &str) -> bool {
+    matches!(
+        kind,
+        "minecraft:zombie"
+            | "minecraft:husk"
+            | "minecraft:drowned"
+            | "minecraft:zombie_villager"
+            | "mca:male_zombie_villager"
+            | "mca:female_zombie_villager"
     )
 }
 

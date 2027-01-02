@@ -826,7 +826,17 @@ impl Hooks for McaStarlingMod {
             .synced_villagers
             .read()
             .ok()
-            .and_then(|map| map.get(&event.entity.id).cloned());
+            .and_then(|map| map.get(&event.entity.id).cloned())
+            .or_else(|| {
+                if server::is_mca_zombie_villager_kind(event.entity.kind) {
+                    Some(VillagerData::fallback_for_entity(
+                        event.entity.id,
+                        event.entity.kind,
+                    ))
+                } else {
+                    None
+                }
+            });
         if let Some(data) = data
             && renderer::render_villager(event.entity, event.draw, &data)
         {

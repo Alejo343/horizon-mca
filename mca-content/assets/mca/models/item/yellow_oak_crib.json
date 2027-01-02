@@ -1,0 +1,7 @@
+{
+  "parent": "item/generated",
+  "textures": {
+    "layer0": "mca:item/crib/frames/oak",
+    "layer1": "mca:item/crib/beds/yellow"
+  }
+}

@@ -57,6 +57,22 @@
     "mca:golden_upright_headstone",
     "mca:golden_slanted_headstone",
     "mca:deepslate_upright_headstone",
-    "mca:deepslate_slanted_headstone"
+    "mca:deepslate_slanted_headstone",
+    "mca:white_oak_crib",
+    "mca:red_oak_crib",
+    "mca:blue_oak_crib",
+    "mca:pink_oak_crib",
+    "mca:light_blue_oak_crib",
+    "mca:yellow_oak_crib",
+    "mca:white_spruce_crib",
+    "mca:white_birch_crib",
+    "mca:white_dark_oak_crib",
+    "mca:white_cherry_crib",
+    "mca:white_acacia_crib",
+    "mca:white_jungle_crib",
+    "mca:white_bamboo_crib",
+    "mca:white_mangrove_crib",
+    "mca:white_crimson_crib",
+    "mca:white_warped_crib"
   ]
 }
