@@ -16,9 +16,16 @@ ROOT = Path(__file__).resolve().parent.parent
 STARLING_MOD = ROOT / "mca-starling"
 
 
-def run(cmd: list[str], cwd: Path | None = None) -> None:
+def cargo_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if os.name == "nt" and not env.get("CARGO_TARGET_DIR") and Path("D:/").exists():
+        env["CARGO_TARGET_DIR"] = "D:\\horizon-cache\\starling-target"
+    return env
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
     print(f"+ {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, cwd=cwd, check=True)
+    subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
 def ensure_starling_checkout(sdk_dir: Path) -> None:
@@ -34,12 +41,39 @@ def ensure_starling_checkout(sdk_dir: Path) -> None:
     run(["git", "checkout", "--force", "FETCH_HEAD"], cwd=sdk_dir)
 
 
+def link_sdk_dir(sdk_dir: Path, sdk_link: Path) -> None:
+    sdk_link.parent.mkdir(parents=True, exist_ok=True)
+    if sdk_link.is_symlink() or sdk_link.exists():
+        if sdk_link.is_symlink() or sdk_link.is_file():
+            sdk_link.unlink()
+        elif os.name == "nt":
+            # En Windows un junction de directorio se elimina con rmdir sin borrar el destino.
+            subprocess.run(["cmd", "/c", "rmdir", str(sdk_link)], check=True)
+        else:
+            shutil.rmtree(sdk_link)
+    try:
+        os.symlink(sdk_dir, sdk_link, target_is_directory=True)
+    except OSError:
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(sdk_link), str(sdk_dir)], check=True)
+        else:
+            raise
+
+
+def default_sdk_dir() -> Path:
+    if os.name == "nt":
+        if Path("D:/horizon-cache/starling-e8f7d15").exists() or Path("D:/").exists():
+            return Path("D:/horizon-cache/starling-e8f7d15")
+        return Path("C:/horizon-mods/cache/starling-e8f7d15")
+    return Path.home() / "horizon-mods" / "cache" / "starling-e8f7d15"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--sdk-dir",
         type=Path,
-        default=Path.home() / "horizon-mods" / "cache" / "starling-e8f7d15",
+        default=default_sdk_dir(),
     )
     parser.add_argument(
         "--out",
@@ -55,17 +89,12 @@ def main() -> None:
     sdk_dir = args.sdk_dir.resolve()
     ensure_starling_checkout(sdk_dir)
     sdk_link = STARLING_MOD / ".sunrise" / "sdk" / "api"
-    sdk_link.parent.mkdir(parents=True, exist_ok=True)
-    if sdk_link.is_symlink() or sdk_link.exists():
-        if sdk_link.is_symlink() or sdk_link.is_file():
-            sdk_link.unlink()
-        else:
-            shutil.rmtree(sdk_link)
-    os.symlink(sdk_dir, sdk_link)
+    link_sdk_dir(sdk_dir, sdk_link)
 
     # 3. Compilar (`cargo check`) y ejecutar tests unitarios (`cargo test`)
-    run(["cargo", "check", "--manifest-path", str(STARLING_MOD / "Cargo.toml")])
-    run(["cargo", "test", "--manifest-path", str(STARLING_MOD / "Cargo.toml")])
+    env = cargo_env()
+    run(["cargo", "check", "--manifest-path", str(STARLING_MOD / "Cargo.toml")], env=env)
+    run(["cargo", "test", "--manifest-path", str(STARLING_MOD / "Cargo.toml")], env=env)
 
     # 4. Empaquetar `mca-starling.smod` limpio (sin `.sunrise/`)
     run(

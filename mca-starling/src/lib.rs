@@ -1,27 +1,40 @@
 //! Mod nativo oficial de Minecraft Comes Alive (MCA Reborn 8.2.3+26.3) para **Starling Android**
 //! (`Sunrise 26.3 · e8f7d15`).
 //!
-//! Fase A1 + A2:
-//! - Puente bidireccional exacto `horizon:mod_net` (`mca:s2c` / `mca:c2s`) con el servidor dedicado
-//!   Horizon 26.3 (`9f42064`) usando `client_packet` + `ServerboundPlayPacket("minecraft:custom_payload")`.
-//! - Renderizado humanoide 3D 64x64 1:1 (`render_living_pre`): piel genética, ojos mendelianos con
-//!   heterocromía/albinismo/parpadeo, ropa por profesión, pelo completo y boss La Parca 3D.
-//! - Pantallas nativas táctiles 1:1 (`InteractScreen`, `BlueprintScreen`, `DestinyScreen`,
-//!   `FamilyTree`, `Editor`, `Chores`) sobre `mod_screen_open("mca")` + `DrawContext`.
+//! Fase A1 + A2 + A3:
+//! - **Multijugador (VPS Horizon 26.3):** puente bidireccional `horizon:mod_net` (`mca:s2c` / `mca:c2s`)
+//!   con el servidor dedicado Horizon 26.3 (`9f42064`).
+//! - **Un Jugador offline (Starling Android):** servidor integrado completo (`server.rs`) sobre
+//!   `sunrise-mod-api` con puente en memoria sin interferir con multijugador, persistencia por
+//!   `AttachmentKey`, catálogo JSON, aldeas, cementerio/La Parca, tareas/guardias, inventario de
+//!   27 slots y los 28 logros oficiales de MCA.
+//! - **Renderizado humanoide 3D 64x64 1:1 (`render_living_pre`):** piel genética, ojos mendelianos
+//!   con heterocromía/albinismo/parpadeo, ropa por profesión, pelo completo, pose acostada en cama
+//!   y boss La Parca 3D.
+//! - **Pantallas nativas táctiles 1:1:** `InteractScreen`, `BlueprintScreen`, `DestinyScreen`,
+//!   `FamilyTree`, `Editor` y `Chores` sobre `mod_screen_open("mca")` + `DrawContext`.
 
 pub mod core;
 mod renderer;
+mod server;
 mod ui;
 mod wire;
 
 use std::collections::HashMap;
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, RwLock};
 
 use mod_api::{
-    self, ClientHost, ClientPacketEvent, ClientPlayerLoggingInEvent, ClientPlayerLoggingOutEvent,
-    ClientTickPostEvent, Flow, Hooks, Identifier, RenderLivingPreEvent, ScreenClosingEvent,
-    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent,
-    ServerboundPlayPacket,
+    self, AddServerReloadListenersEvent, BlockChangedEvent, BlockMetadata, ClientHost,
+    ClientPacketEvent, ClientPlayerLoggingInEvent, ClientPlayerLoggingOutEvent,
+    ClientTickPostEvent, EntityInteractEvent, EntityJoinLevelEvent, EntityLeaveLevelEvent, Flow,
+    Hooks, HostSide, Identifier, InteractionResult, LevelHost, LivingDeathEvent,
+    PlayerAdvancementProgressEvent, PlayerContainerCloseEvent, PlayerLoggedInEvent,
+    PlayerLoggedOutEvent, PlayerStartTrackingEvent, PlayerStopTrackingEvent, RegisterCommandsEvent,
+    Registrar, RegistrationContext, ReloadContext, RenderLivingPreEvent, RightClickBlockEvent,
+    RightClickItemEvent, ScreenClosingEvent, ScreenKeyPressedPreEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, ServerHost, ServerStartedEvent,
+    ServerStoppedEvent, ServerTickEvent, ServerTickPhase, ServerboundPlayPacket,
 };
 
 use crate::core::chores::Chore;
@@ -31,10 +44,15 @@ use crate::core::{
     CHANNEL_C2S, CHANNEL_S2C, ClientToServer, MOD_VERSION, PROTOCOL_VERSION, ServerToClient,
     decode_message, encode_message,
 };
-use crate::ui::{DestinyUiState, InteractUiState, KeyResult, MOD_SCREEN_ID, PendingClientAction, ScreenPage};
+use crate::server::McaServerState;
+use crate::ui::{
+    DestinyUiState, InteractUiState, KeyResult, MOD_SCREEN_ID, PendingClientAction, ScreenPage,
+};
 
 #[derive(Default)]
 struct McaStarlingMod {
+    /// Estado del servidor integrado (solo activo en Un Jugador / LAN dentro de Starling).
+    server: Arc<McaServerState>,
     /// Aldeanos sincronizados por el servidor para renderizado humanoide 3D (`render_living_pre`).
     synced_villagers: RwLock<HashMap<u32, VillagerData>>,
     /// Estado de la pantalla modal activa (`InteractScreen`, `BlueprintScreen`, `DestinyScreen`).
@@ -51,6 +69,10 @@ impl McaStarlingMod {
     }
 
     fn send_c2s(&self, host: &mut dyn ClientHost, msg: &ClientToServer) {
+        if self.server.local_server_active.load(Ordering::Relaxed) {
+            self.server.push_c2s(msg.clone());
+            return;
+        }
         let Ok(payload) = encode_message(msg) else {
             return;
         };
@@ -397,6 +419,182 @@ impl McaStarlingMod {
 
 #[mod_api::sunrise_mod]
 impl Hooks for McaStarlingMod {
+    // ---- Registro y Catálogo (Servidor integrado Un Jugador) ----
+
+    fn register(&self, registrar: &mut dyn Registrar, _cx: &RegistrationContext) {
+        self.server.register(registrar);
+    }
+
+    fn add_server_reload_listeners(
+        &self,
+        _cx: &dyn ReloadContext,
+        event: &mut AddServerReloadListenersEvent<'_>,
+    ) {
+        self.server.add_server_reload_listeners(event.listeners);
+    }
+
+    fn register_commands(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut RegisterCommandsEvent<'_>,
+    ) {
+        McaServerState::register_commands(&self.server, event.commands);
+    }
+
+    // ---- Ciclo de vida del Servidor Integrado ----
+
+    fn server_started(&self, _host: &mut dyn ServerHost, _event: &mut ServerStartedEvent) {
+        self.server.on_server_started();
+    }
+
+    fn server_stopped(&self, _host: &mut dyn ServerHost, _event: &mut ServerStoppedEvent) {
+        self.server.on_server_stopped();
+    }
+
+    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+        if matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
+            self.server.on_server_tick_end(host);
+        }
+    }
+
+    fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
+        self.server.on_player_logged_in(host, event.player, event.name);
+    }
+
+    fn player_logged_out(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
+        self.server.on_player_logged_out(host, event.player);
+    }
+
+    fn entity_join_level(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut EntityJoinLevelEvent<'_>,
+    ) -> Flow {
+        let eid = event.subject.id();
+        self.server
+            .on_entity_join_level(host, eid, event.kind, event.pos);
+        Flow::Continue
+    }
+
+    fn entity_leave_level(&self, host: HostSide<'_>, event: &mut EntityLeaveLevelEvent<'_>) {
+        if let HostSide::Server(sh) = host {
+            self.server.on_entity_leave_level(sh, event.entity);
+        }
+    }
+
+    fn player_start_tracking(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerStartTrackingEvent<'_>,
+    ) {
+        self.server
+            .on_player_start_tracking(host, event.entity, event.uuid, event.kind);
+    }
+
+    fn player_stop_tracking(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut PlayerStopTrackingEvent<'_>,
+    ) {
+        self.server.on_player_stop_tracking(event.entity, event.kind);
+    }
+
+    fn player_advancement_progress(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerAdvancementProgressEvent<'_>,
+    ) {
+        self.server.on_player_advancement_progress(
+            host,
+            event.player,
+            event.advancement,
+            event.progress_type,
+        );
+    }
+
+    fn block_changed(&self, host: &dyn LevelHost, event: &mut BlockChangedEvent) {
+        if let Ok(name) = host.block_states().name(event.new.block()) {
+            self.server
+                .queue_tombstone([event.pos.x, event.pos.y, event.pos.z], name.to_owned());
+        }
+    }
+
+    fn player_container_close(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerContainerCloseEvent<'_>,
+    ) {
+        self.server
+            .on_player_container_close(host, event.player, event.menu);
+    }
+
+    fn entity_interact(
+        &self,
+        host: HostSide<'_>,
+        event: &mut EntityInteractEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let HostSide::Server(sh) = host else {
+            return None;
+        };
+        self.server
+            .on_entity_interact(sh, event.entity, event.kind, event.stack)
+    }
+
+    fn right_click_block(
+        &self,
+        host: HostSide<'_>,
+        event: &mut RightClickBlockEvent<'_>,
+    ) -> Flow {
+        let HostSide::Server(sh) = host else {
+            return Flow::Continue;
+        };
+        if self.server.on_right_click_block(
+            sh,
+            event.click.player,
+            event.click.pos,
+            event.click.stack,
+        ) {
+            *event.cancellation_result = InteractionResult::Consume;
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn right_click_item(
+        &self,
+        host: HostSide<'_>,
+        event: &mut RightClickItemEvent<'_>,
+    ) -> Flow {
+        let HostSide::Server(sh) = host else {
+            return Flow::Continue;
+        };
+        if self
+            .server
+            .on_right_click_item(sh, event.click.player, event.click.stack)
+        {
+            *event.cancellation_result = InteractionResult::Consume;
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn living_death(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut LivingDeathEvent<'_>,
+    ) -> Flow {
+        if self
+            .server
+            .on_living_death(host, event.entity, event.kind, event.source.causing)
+        {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    // ---- Cliente (Render 3D + UI táctil + Puente Multijugador/Un Jugador) ----
+
     fn client_player_logging_in(
         &self,
         _host: &mut dyn ClientHost,
@@ -415,6 +613,7 @@ impl Hooks for McaStarlingMod {
         _host: &mut dyn ClientHost,
         _event: &mut ClientPlayerLoggingOutEvent,
     ) {
+        self.server.local_server_active.store(false, Ordering::Relaxed);
         if let Ok(mut map) = self.synced_villagers.write() {
             map.clear();
         }
@@ -443,6 +642,12 @@ impl Hooks for McaStarlingMod {
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+        // 1. Drenar mensajes del servidor integrado local (Un Jugador Android)
+        for msg in self.server.drain_s2c() {
+            self.handle_s2c(host, msg);
+        }
+
+        // 2. Drenar acciones diferidas de la UI táctil
         let actions: Vec<PendingClientAction> = self
             .pending_client_actions
             .lock()
